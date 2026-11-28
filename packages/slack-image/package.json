@@ -1,0 +1,13 @@
+{
+  "name": "opencli-plugin-slack-image",
+  "version": "0.1.75",
+  "private": true,
+  "type": "module",
+  "description": "Slack Bot DM image generation, editing, and original-thread download",
+  "peerDependencies": {
+    "@jackwener/opencli": ">=2.0.2-fengwk.2"
+  },
+  "peerDependenciesMeta": {
+    "@jackwener/opencli": { "optional": true }
+  }
+}

@@ -285,7 +285,6 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
   let priorInPlaceRetry = false;
   let startAssetIndex = 0;
   let clearRefreshUsed = false;
-  let baselineSlots = 0;
   const mentionDebug = createMentionDebugSession(resolveMentionDebugOptions());
 
   // Always start with a fresh reload: chat history + leftover reference cards
@@ -301,7 +300,7 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
         console.error(`[jimeng-agent] surface modeText=${JSON.stringify(s.modeText)} dockText=${JSON.stringify(s.dockText)} agentSelected=${s.agentSelected} autoEnabled=${s.autoEnabled} videoSelected=${s.videoSelected} autoFromDock=${s.autoFromDock} autoPopupOpen=${s.autoPopupOpen} editorReady=${s.editorReady} fileInputs=${s.fileInputCount}`);
       }
       if (startAssetIndex === 0) {
-        baselineSlots = await clearInitialDraftState(page);
+        await clearInitialDraftState(page);
       }
       await selectAgentMode(page);
       const preference = await configureAutoVideoPreference(page);
@@ -309,7 +308,7 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
       // here, then close it before any upload/prompt typing.
       await runPreInputControlsCheck(page, preference);
       await closeVisiblePreferenceTooltip(page);
-      await uploadReferenceAssets(page, preparedAssets, uploads, startAssetIndex, baselineSlots);
+      await uploadReferenceAssets(page, preparedAssets, uploads, startAssetIndex);
       // Jimeng may insert an uploaded reference chip at the document start.
       // Match the established flow: clear that platform-added draft state
       // before writing the canonical prompt and its explicit @ mentions.
@@ -320,7 +319,7 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
         page,
         canonical.agentPrompt,
         preparedAssets,
-        { requireSubmitArmed: !!canonical.submit },
+        { requireSubmitArmed: !!canonical.submit, uploads },
       );
       let submitted = false;
       let submitResult = null;
@@ -402,6 +401,10 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
         } else if (isSubmitFailure) {
           errPrefix = 'JIMENG_SUBMIT_FAILED';
           hint = `No generation was submitted. ${failure.hint} Inspect the visible Jimeng workspace and retry.`;
+        } else if (failure.retryable === false) {
+          hint = failure.hint.startsWith('No generation was submitted.')
+            ? failure.hint
+            : `No generation was submitted. ${failure.hint}`;
         } else {
           hint = `No generation was submitted. ${failure.hint} Retry with --retry ${Number(canonical.retry ?? 0) + 1} after checking the visible Jimeng workspace.`;
         }
@@ -666,7 +669,8 @@ export async function probeJimengAgentSurface(page) {
       let node = editor.parentElement;
       for (let i = 0; node && i < 10; i += 1, node = node.parentElement) dockRoots.push(node);
     }
-    const dockScope = dockRoots[dockRoots.length - 1] || document.body;
+    // The first probe can run before navigation creates <body>.
+    const dockScope = dockRoots[dockRoots.length - 1] || document.body || document;
     const dockElements = [...dockScope.querySelectorAll('button, [role="button"], [role="combobox"]')]
       .filter(visible)
       .filter((el) => !el.closest('[role="tooltip"]'));
@@ -1421,19 +1425,17 @@ async function assertMediaReferenceVisibility(page, assets, startAssetIndex) {
   throw err;
 }
 
-async function uploadReferenceAssets(page, assets, uploads, startAssetIndex, baselineSlots) {
+async function uploadReferenceAssets(page, assets, uploads, startAssetIndex) {
   await assertMediaReferenceVisibility(page, assets, startAssetIndex);
   for (let index = startAssetIndex; index < assets.length; index += 1) {
     const asset = assets[index];
     const before = await collectDockReferenceSnapshot(page);
-    // Empty upload slots are unremovable placeholders that never expose an
-    // asset to the mention picker, and Jimeng may add/fill them differently
-    // on slow hosts. When the strip is collapsed, the visible "more" card
-    // represents hidden references, so the visible media count can be lower
-    // than the number already confirmed by this upload loop.
     const mediaCardCount = countVisibleMediaReferences(before.cards);
-    const collapsedMore = hasCollapsedReferenceMore(before.cards);
-    if (mediaCardCount !== index && !(collapsedMore && mediaCardCount < index)) {
+    const hiddenImages = getHiddenImageSources(before, mediaCardCount, assets.slice(0, index), uploads);
+    const prefixConfirmed = hiddenImages
+      ? await confirmImagesInMentionPicker(page, hiddenImages)
+      : mediaCardCount === index || (before.hasCollapsedMoreEntry && mediaCardCount < index);
+    if (!prefixConfirmed) {
       const cardDump = (before.cards || []).map((card) => ({
         id: card.identity,
         slot: card.hasUploadSlot,
@@ -1446,7 +1448,7 @@ async function uploadReferenceAssets(page, assets, uploads, startAssetIndex, bas
       throw phaseError(
         'upload',
         `Expected ${index} confirmed Jimeng media card(s) before ${asset.label} (${index} upload(s)), found ${mediaCardCount}`
-        + ` (slots=${before.count - mediaCardCount}, details=${JSON.stringify(cardDump)})`,
+        + ` (slots=${before.count - mediaCardCount}, pickerConfirmed=${hiddenImages ? false : 'not checked'}, details=${JSON.stringify(cardDump)})`,
         'No generation was submitted. The upload sequence stopped before writing the prompt.',
         index,
       );
@@ -1468,6 +1470,7 @@ async function uploadReferenceAssets(page, assets, uploads, startAssetIndex, bas
     const alertBaselineMarker = nextMarker(`upload-alerts-${index}`);
     const baselineAlerts = await markVisibleUploadAlertBaseline(page, alertBaselineMarker);
 
+    let previewSrc;
     try {
       try {
         // Assign exactly one file per change event. Jimeng can silently discard a
@@ -1483,7 +1486,7 @@ async function uploadReferenceAssets(page, assets, uploads, startAssetIndex, bas
         );
       }
 
-      await waitForUploadCompletion(
+      previewSrc = await waitForUploadCompletion(
         page,
         asset,
         index,
@@ -1499,7 +1502,7 @@ async function uploadReferenceAssets(page, assets, uploads, startAssetIndex, bas
     // last clear hover ended. Move it to the composer so no history-card
     // tooltip overlay can rise during the next upload's wait.
     await parkMouseAtComposer(page);
-    uploads[index] = asset;
+    uploads[index] = { ...asset, previewSrc };
     uploads.length = index + 1;
   }
 }
@@ -1811,7 +1814,7 @@ async function waitForUploadCompletion(
       const moderationHint = /审核|未通过|不通过|违规|敏感|拒绝|content.*review|violat/i.test(
         failureText,
       );
-      throw phaseError(
+      const failure = phaseError(
         'upload',
         `Jimeng rejected ${asset.label} (${asset.filename}): ${failureText}`,
         moderationHint
@@ -1819,19 +1822,18 @@ async function waitForUploadCompletion(
           : 'No generation was submitted. The visible UI rejected this file; check account/workspace entitlement and retry later.',
         failedAssetIndex,
       );
+      if (moderationHint) failure.retryable = false;
+      throw failure;
     }
     // `confirmed` requires exactly ONE ready candidate: Jimeng can transiently
     // create a duplicate processing card on slow hosts; confirming two cards
     // would shift @图片N numbering and the next pre-upload gate would fail
-    // ('found 4' ghost-card pattern). A single stable card is the contract, and
-    // it must repeat on two consecutive polls so a transient re-render does not
-    // count as "upload complete".
+    // ('found 4' ghost-card pattern). After two stable polls, wait through
+    // the settling window and sample again while rejection alerts still belong
+    // to this asset. A preview can revert to an empty slot during that window.
     stablePolls = poll.confirmed ? stablePolls + 1 : 0;
-    if (stablePolls >= 2) {
-      await page.sleep(asset.kind === 'image' ? 0.8 : 1.2);
-      return;
-    }
-    await page.sleep(0.5);
+    if (stablePolls >= 3) return poll.candidates[0].mediaSrc;
+    await page.sleep(stablePolls === 2 ? (asset.kind === 'image' ? 0.8 : 1.2) : 0.5);
   }
 
   const final = await collectDockReferenceSnapshot(page).catch(() => null);
@@ -3405,22 +3407,103 @@ export async function runPreInputControlsCheck(page, preference = null) {
 }
 
 /**
+ * A compact dock can show the first and latest uploads plus an empty slot,
+ * without a "more" control. Never count the slot or infer uploads from CSS.
+ * Only the picker can prove the full set, using exact labels and the distinct
+ * preview sources of the cards acknowledged by this attempt.
+ */
+function getHiddenImageSources(dock, visibleCount, assets, uploads = []) {
+  if (visibleCount >= assets.length || dock.hasCollapsedMoreEntry || dock.strips !== 1
+      || dock.busy || uploads.length !== assets.length) return null;
+  const sources = new Map();
+  for (const [index, asset] of assets.entries()) {
+    const upload = uploads[index];
+    if (asset.kind !== 'image' || upload?.label !== asset.label || !upload.previewSrc) return null;
+    sources.set(asset.label, upload.previewSrc);
+  }
+  return sources.size === assets.length && new Set(sources.values()).size === assets.length ? sources : null;
+}
+
+async function collectMentionPickerReferences(page) {
+  return page.evaluate(`(() => {
+    ${buildPromptEditorLocatorScript()}
+    const referenceLists = [...document.querySelectorAll('.lv-select-popup-inner[role="listbox"]')].filter(visible)
+      .map((list) => [...list.querySelectorAll('li.lv-select-option[role="option"]')].filter(visible)
+        .filter((option) => !option.matches('[aria-disabled="true"], .lv-select-option-wrapper-disabled')))
+      .filter((options) => options.length);
+    if (referenceLists.length !== 1) return [];
+    return referenceLists[0].map((option) => ({
+      label: (option.innerText || option.textContent || '').trim(),
+      previewSrc: option.querySelector('img[src]')?.getAttribute('src') || null,
+    }));
+  })()`);
+}
+
+async function confirmImagesInMentionPicker(page, sources) {
+  const before = await collectContentCheckpointSnapshot(page);
+  if (!before.surfaceReady || before.menuVisible) return false;
+  const opened = await openMentionPickerViaToolbar(page);
+  if (!opened?.ok) return false;
+  let matched = false;
+  let closed = false;
+  try {
+    const deadline = Date.now() + 3_000;
+    do {
+      const options = await collectMentionPickerReferences(page);
+      matched = options.length === sources.size
+        && new Set(options.map(({ label }) => label)).size === sources.size
+        && options.every(({ label, previewSrc }) => sources.has(label) && sources.get(label) === previewSrc);
+      if (matched) break;
+      await page.sleep(0.15);
+    } while (Date.now() < deadline);
+  } finally {
+    // Clicking the editor closes the toolbar picker without selecting an
+    // asset, typing a query or activating the adjacent Generate control.
+    const marker = nextMarker('close-reference-picker');
+    const marked = await page.evaluate(`(() => {
+      ${buildPromptEditorLocatorScript()}
+      const editor = findPromptEditor();
+      if (!editor) return false;
+      editor.setAttribute(${JSON.stringify(TARGET_ATTR)}, ${JSON.stringify(marker)});
+      return true;
+    })()`);
+    if (marked) {
+      await page.click(`[${TARGET_ATTR}="${marker}"]`);
+      const deadline = Date.now() + 1_500;
+      do {
+        const after = await collectContentCheckpointSnapshot(page);
+        if (!after.menuVisible) {
+          closed = after.surfaceReady && after.rawAt === before.rawAt
+            && JSON.stringify(after.editorLines) === JSON.stringify(before.editorLines)
+            && JSON.stringify(after.observedMentionLabels) === JSON.stringify(before.observedMentionLabels);
+          break;
+        }
+        await page.sleep(0.15);
+      } while (Date.now() < deadline);
+    }
+  }
+  return matched && closed;
+}
+
+/**
  * Post-input content gate: references + prompt only.
  * Does not reopen preference panels.
  */
 export async function runContentCheckpoint(page, agentPrompt, assets, options = {}) {
-  const snapshot = await collectContentCheckpointSnapshot(page);
   const expectations = buildCheckpointExpectations(agentPrompt, assets);
-  // Reference cards are counted from the dock strip, never from remove-button
-  // attributes (those only exist/hover on some UI versions). Empty upload
-  // slots (trailing "+" placeholder) are not references and are excluded.
   const dock = await collectDockReferenceSnapshot(page);
   const visibleReferenceCount = countVisibleMediaReferences(dock.cards);
-  snapshot.referenceCount = (
-    dock.hasCollapsedMoreEntry === true
+  const hiddenImages = getHiddenImageSources(dock, visibleReferenceCount, assets, options.uploads);
+  const pickerConfirmed = hiddenImages ? await confirmImagesInMentionPicker(page, hiddenImages) : null;
+  const snapshot = await collectContentCheckpointSnapshot(page);
+  const chipSourcesMatch = pickerConfirmed === true
+    && snapshot.observedMentionSources?.length === expectations.expectedMentions
+    && snapshot.observedMentionLabels.every((label, index) =>
+      hiddenImages.has(label) && hiddenImages.get(label) === snapshot.observedMentionSources[index]);
+  const legacyCollapsed = dock.hasCollapsedMoreEntry === true
     && visibleReferenceCount < expectations.expectedReferences
-    && snapshot.mentionCount === expectations.expectedMentions
-  )
+    && snapshot.mentionCount === expectations.expectedMentions;
+  snapshot.referenceCount = chipSourcesMatch || legacyCollapsed
     ? expectations.expectedReferences
     : visibleReferenceCount;
   snapshot.requireSubmitArmed = options.requireSubmitArmed === true;
@@ -3434,6 +3517,8 @@ export async function runContentCheckpoint(page, agentPrompt, assets, options = 
       observedMentions: snapshot.mentionCount,
       expectedReferences: expectations.expectedReferences,
       observedReferences: snapshot.referenceCount,
+      pickerConfirmed,
+      chipSourcesMatch,
       observedLabels: snapshot.observedMentionLabels,
       rawAt: snapshot.rawAt,
       menuVisible: snapshot.menuVisible,
@@ -3474,11 +3559,15 @@ export async function collectContentCheckpointSnapshot(page) {
         return String(clone.textContent || '').split('\\n');
       })
       : [];
-    const observedMentionLabels = editor
+    const observedMentions = editor
       ? [...editor.querySelectorAll(${JSON.stringify(RICH_MENTION_SELECTOR)})]
-        .map((node) => (node.innerText || node.textContent || '').replace(/\\s+/g, '').trim())
-        .filter(Boolean)
+        .map((node) => ({
+          label: (node.innerText || node.textContent || '').replace(/\\s+/g, '').trim(),
+          previewSrc: node.querySelector('img[src]')?.getAttribute('src') || null,
+        }))
+        .filter(({ label }) => label)
       : [];
+    const observedMentionLabels = observedMentions.map(({ label }) => label);
     const menuVisible = [...document.querySelectorAll(${JSON.stringify(MENTION_OPTION_SELECTOR)})]
       .some((el) => {
         const style = window.getComputedStyle(el);
@@ -3500,10 +3589,11 @@ export async function collectContentCheckpointSnapshot(page) {
     });
     return {
       surfaceReady,
-      // Overridden by runContentCheckpoint with the dock-strip count.
+      // Overridden by runContentCheckpoint with the verified reference count.
       referenceCount: 0,
       mentionCount: observedMentionLabels.length,
       observedMentionLabels,
+      observedMentionSources: observedMentions.map(({ previewSrc }) => previewSrc),
       rawAt: editorText.includes('@'),
       menuVisible,
       editorLines: editorLines.map((line) => String(line || '')

@@ -2,6 +2,12 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.75
+
+- Add browser-only `slack-image generate` and `wait`. Both use the Slack account signed in to the selected Chrome profile, without a Slack App, token configuration or cookie export. `wait` recovers images from the target Bot's first image-bearing reply in the original thread without sending a message. Omit `--op` on Hub; use the execution resources instead.
+- Fix `jimeng-agent video` rejecting five-image drafts when the compact dock shows only two previews. Where the image count is short and there is no explicit “more” entry, verify the picker labels and preview sources against this run's uploads and the prompt's rich mentions. Recheck after upload settling and stop automatic retries on explicit moderation rejection.
+- Align all six plugins at `0.1.75`. Local live checks covered Jimeng five-image preparation without submission and Slack recovery from an existing thread, not a fresh Slack send or a production Hub run. Explicitly update installed plugins on Hub, add `slack-image` to the target instance, and refresh the command catalog. No Hub code change is needed.
+
 ## v0.1.73
 
 - Fix generated-image native-download compatibility: arm the Chrome waiter before activating `Download`, accept a direct image receipt, or wait for an asynchronously populated menu and click only the exact single-image item. Recognize a unique expanded portal menu without `aria-controls`; never select a series/bulk download.
@@ -87,6 +93,7 @@ Personal OpenCLI plugins, installed via the official plugin mechanism.
 | `douyin-ext` | `packages/douyin-ext` | Douyin video downloader (in-page read-only metadata fetch + Node streaming MP4 download, bypassing third-party extensions) |
 | `gemini-agent` | `packages/gemini-agent` | Protocol-stream Gemini agent (StreamGenerate text/images, sequential upload, native generated-image download) |
 | `jimeng-agent` | `packages/jimeng-agent` | Jimeng Agent video drafts on Generate and AI Canvas (checkpointed prepare/`--submit`, exact resource correlation, status search, official download) |
+| `slack-image` | [`packages/slack-image`](packages/slack-image/README.md) | Slack Bot DM image generation and editing, with original-thread recovery and downloads |
 
 ## Requirements (fork)
 
@@ -121,12 +128,14 @@ opencli plugin uninstall chatgpt-agent 2>/dev/null || true
 opencli plugin uninstall douyin-ext 2>/dev/null || true
 opencli plugin uninstall gemini-agent 2>/dev/null || true
 opencli plugin uninstall jimeng-agent 2>/dev/null || true
+opencli plugin uninstall slack-image 2>/dev/null || true
 opencli plugin uninstall utils 2>/dev/null || true
 # Local installs use the standalone subplugin path (not the monorepo root).
 opencli plugin install "${REPO}/packages/chatgpt-agent"
 opencli plugin install "${REPO}/packages/douyin-ext"
 opencli plugin install "${REPO}/packages/gemini-agent"
 opencli plugin install "${REPO}/packages/jimeng-agent"
+opencli plugin install "${REPO}/packages/slack-image"
 opencli plugin install "${REPO}/packages/utils"
 
 # verify
@@ -140,6 +149,7 @@ opencli jimeng-agent canvas-video --help
 opencli jimeng-agent canvas-v0-create --help
 opencli jimeng-agent canvas-v0-video --help
 opencli jimeng-agent canvas-status --help
+opencli slack-image generate --help
 opencli utils scrape --help
 ```
 
@@ -158,6 +168,7 @@ opencli plugin uninstall gemini-agent 2>/dev/null || true
 opencli plugin install github:fengwk/my-opencli/gemini-agent
 opencli plugin uninstall jimeng-agent 2>/dev/null || true
 opencli plugin install github:fengwk/my-opencli/jimeng-agent
+opencli plugin install github:fengwk/my-opencli/slack-image
 opencli plugin uninstall utils 2>/dev/null || true
 opencli plugin install github:fengwk/my-opencli/utils
 
@@ -171,6 +182,7 @@ opencli jimeng-agent canvas-video --help
 opencli jimeng-agent canvas-v0-create --help
 opencli jimeng-agent canvas-v0-video --help
 opencli jimeng-agent canvas-status --help
+opencli slack-image wait --help
 opencli utils scrape --help
 ```
 
@@ -203,6 +215,8 @@ Notes:
 - Do not treat lock entries as a substitute for pinning; reinstall/update can move with the remote default branch.
 
 ## Usage
+
+For `slack-image`, see [Slack setup and commands](packages/slack-image/README.md).
 
 ```bash
 # scrape a URL in the host Chrome without stealing the current tab

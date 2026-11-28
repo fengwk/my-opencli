@@ -27,6 +27,7 @@ import {
   prepareJimengAgentAsk,
   probeJimengAgentSurface,
   resolveMentionDebugOptions,
+  runContentCheckpoint,
   runPreInputControlsCheck,
   submitPreparedGeneration,
 } from '../src/agent-dom.js';
@@ -109,15 +110,18 @@ function createPreferencePage(options = {}) {
       <button role="switch" aria-checked="${state.legacyAuto}" data-control="switch">自动</button>
       <label><input type="radio" value="image" ${state.video ? '' : 'checked'}>图片</label>
       <label data-control="video"><input type="radio" value="video" ${state.video ? 'checked' : ''}>视频</label>`;
-    const $ = load(`<!doctype html><html><body>
+    const $ = load(state.loading ? '<html><head></head></html>' : `<!doctype html><html><body>
       <div class="dock">
         <div role="combobox">Agent 模式</div>
         <button aria-expanded="${state.open}" ${state.dockAria ? `aria-label="${state.dockAria}"` : ''} data-control="dock">${state.dock}</button>
         ${state.imageDock ? '<button>图片</button>' : ''}
-        <div class="tiptap ProseMirror" contenteditable="true">${state.editorHtml || ''}</div>
+        <div class="tiptap ProseMirror" contenteditable="true" data-control="editor">${state.editorHtml || ''}</div>
         <input type="file">
+        ${state.referenceStripHtml || ''}
+        ${state.referenceMenuHtml ? '<button data-control="reference-menu" aria-label="提及"></button>' : ''}
       </div>
       ${state.open ? `<div role="tooltip">${state.kind === 'legacy' ? legacyPanel : currentPanel}</div>` : ''}
+      ${state.referenceMenuOpen ? state.referenceMenuHtml : ''}
     </body></html>`);
     const wrappers = new WeakMap();
     HTMLElement = class {
@@ -156,7 +160,7 @@ function createPreferencePage(options = {}) {
       return wrappers.get(node);
     }
     document = {
-      body: wrap($('body')[0]),
+      body: state.loading ? null : wrap($('body')[0]),
       activeElement: null,
       querySelectorAll: (selector) => $(selector).toArray().map(wrap),
       querySelector: (selector) => $(selector).toArray().map(wrap)[0] || null,
@@ -174,6 +178,8 @@ function createPreferencePage(options = {}) {
     clicks.push(control);
     if (control === state.throwControl) throw new Error('target replaced');
     if (control === 'dock') state.open = !state.open;
+    if (control === 'reference-menu') state.referenceMenuOpen = true;
+    if (control === 'editor') state.referenceMenuOpen = false;
     if (control !== state.blocked) {
       if (control === 'video') state.video = true;
       if (control === 'model') state.model = true;
@@ -303,7 +309,68 @@ describe('jimeng-agent/agent-dom — rich reference chip DOM', () => {
   });
 });
 
+describe('jimeng-agent/agent-dom — compact reference checkpoint', () => {
+  const uploads = Array.from({ length: 3 }, (_, i) => ({
+    kind: 'image', label: `图片${i + 1}`, previewSrc: `blob:image-${i + 1}`,
+  }));
+
+  function makePage({ options = uploads, chipSrc = uploads[1].previewSrc, legacyMore = false } = {}) {
+    // The compact dock shows first + latest + a slot, but 图片2 still exists
+    // in the picker. Include an uploaded asset not mentioned in the prompt.
+    return createPreferencePage({
+      referenceStripHtml: `<div class="references-test"><div class="reference-group-test" style="--reference-count: 3;">
+        <div class="reference-item-test" data-index="0"><img src="blob:image-1"></div>
+        <div class="reference-item-test" data-index="1"><img src="blob:image-3">${legacyMore ? '<span class="collapsed-more-entry-test"></span>' : ''}</div>
+        <div class="reference-item-test" data-index="2"><div class="reference-upload-test"></div></div>
+      </div></div>`,
+      referenceMenuHtml: `<div class="lv-select-popup-inner" role="listbox"><ul>
+        ${options.map(({ label, previewSrc }) => `<li class="lv-select-option" role="option"><img src="${previewSrc}">${label}</li>`).join('')}
+        <li class="lv-select-option lv-select-option-wrapper-disabled" role="option"></li>
+      </ul><div class="lv-select-option">创建主体</div></div>`,
+      editorHtml: `<p>参考<span class="node-referenceMentionTag"><img src="${chipSrc}">图片2</span></p>`,
+    });
+  }
+
+  it('confirms hidden images by picker source and leaves the composer unchanged', async () => {
+    const { page, clicks } = makePage();
+    const report = await runContentCheckpoint(page, '参考@图片2', uploads, { uploads });
+    expect(report.observed).toMatchObject({ referenceCount: 3, mentionLabels: ['图片2'] });
+    expect(clicks).toEqual(['reference-menu', 'editor']);
+  });
+
+  it('keeps the explicit legacy more-entry checkpoint without opening the new picker', async () => {
+    const { page, clicks } = makePage({ legacyMore: true });
+    const report = await runContentCheckpoint(page, '参考@图片2', uploads, { uploads });
+    expect(report.observed.referenceCount).toBe(3);
+    expect(clicks).toEqual([]);
+  });
+
+  it.each([
+    ['missing option', { options: [uploads[0], uploads[2]] }, false],
+    ['duplicate option', { options: [uploads[0], uploads[1], uploads[1]] }, false],
+    ['swapped option sources', { options: [
+      uploads[0], { ...uploads[1], previewSrc: uploads[2].previewSrc }, { ...uploads[2], previewSrc: uploads[1].previewSrc },
+    ] }, false],
+    ['chip bound to a different source', { chipSrc: uploads[2].previewSrc }, true],
+  ])('rejects a %s despite the matching CSS count and chip label', async (_, fixture, pickerConfirmed) => {
+    const { page, clicks } = makePage(fixture);
+    await expect(runContentCheckpoint(page, '参考@图片2', uploads, { uploads })).rejects.toThrow(
+      new RegExp(`referenceCount.*"pickerConfirmed":${pickerConfirmed},"chipSourcesMatch":false`),
+    );
+    expect(clicks).toEqual(['reference-menu', 'editor']);
+  });
+});
+
 describe('jimeng-agent/agent-dom — Auto/video preference cards', () => {
+  it('keeps waiting when navigation has not created the document body yet', async () => {
+    // A probe during navigation must report not ready instead of escaping the wait loop.
+    const { page, state, render } = createPreferencePage({ loading: true });
+    expect(await probeJimengAgentSurface(page)).toMatchObject({ ready: false, editorCount: 0 });
+    state.loading = false;
+    render();
+    expect(await probeJimengAgentSurface(page)).toMatchObject({ ready: true, editorCount: 1 });
+  });
+
   it('configures a re-rendering smart card, verifies it, and closes it without reopening', async () => {
     // A closed 智能 dock alone must not certify video; exercise the actual DOM
     // expressions and all four selections across node replacement.
@@ -1694,7 +1761,13 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
   function createOrchestrationPageMock({
     networkEntries = [],
     visibilityState = null,
+    uploadSnapshot = null,
+    pickerReferences = null,
   } = {}) {
+    let uploadCount = 0;
+    let uploadPoll = 0;
+    let referenceCount = 0;
+    let pickerOpen = false;
     let submitAttempts = 0;
     let captureReadCount = 0;
     let visibilityProbes = 0;
@@ -1712,13 +1785,18 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
       }),
       click: vi.fn(async (sel) => {
         clicks.push(sel);
+        if (sel.includes('mention-at-')) pickerOpen = true;
+        if (sel.includes('close-reference-picker-')) pickerOpen = false;
         return { ok: true };
       }),
       nativeClick: vi.fn(async () => ({})),
       nativeKeyPress: vi.fn(async () => ({})),
       nativeType: vi.fn(async () => ({})),
       insertText: vi.fn(async () => ({})),
-      setFileInput: vi.fn(async () => ({})),
+      setFileInput: vi.fn(async () => {
+        uploadCount += 1;
+        uploadPoll = 0;
+      }),
       cdp: vi.fn(async () => ({})),
       startNetworkCapture: vi.fn(async () => {
         captureReadCount = 0;
@@ -1733,6 +1811,18 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
         return networkEntries;
       }),
       evaluate: vi.fn(async (expr) => {
+        if (pickerReferences && expr.includes('const referenceLists')) {
+          return pickerOpen ? pickerReferences(uploadCount) : [];
+        }
+        if (uploadSnapshot && expr.includes('const stripCandidates')) {
+          const { cards, alerts = [] } = uploadSnapshot(uploadCount, ++uploadPoll);
+          referenceCount = cards.filter((card) => !card.hasUploadSlot).length;
+          return { ok: true, strips: [{ descendants: cards }], alerts };
+        }
+        if (uploadSnapshot && expr.includes('const preferred = inputs.filter')) {
+          return { ok: true, selector: '#reference-upload' };
+        }
+        if (uploadSnapshot && expr.includes('const registry = Object.create(null)')) return [];
         // Reference-kind visibility gate (only media references probe this).
         if (expr === 'document.visibilityState') {
           visibilityProbes += 1;
@@ -1763,11 +1853,12 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
         if (expr.includes('observedMentionLabels') || expr.includes('submitCandidates')) {
           return {
             surfaceReady: true,
-            referenceCount: 0,
+            referenceCount,
             mentionCount: 0,
             observedMentionLabels: [],
+            observedMentionSources: [],
             rawAt: false,
-            menuVisible: false,
+            menuVisible: pickerOpen,
             editorLines: ['prompttext资产编号：' + ASSET_ID],
             editorTextNormalized: 'prompttext资产编号：' + ASSET_ID,
             submitEnabled: true,
@@ -1853,6 +1944,88 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
       submitRequestCount: 0,
     });
     expect(page.clicks.some((c) => c.includes('submit'))).toBe(false);
+  });
+
+  function imageUploadCards(count, { emptyLast = false } = {}) {
+    return Array.from({ length: count }, (_, i) => ({
+      classes: ['reference-item-test'],
+      dataIndex: String(i),
+      mediaSrc: emptyLast && i === count - 1 ? null : `blob:image-${i}`,
+      hasUploadSlot: emptyLast && i === count - 1,
+    }));
+  }
+
+  function prepareImageSequence(page) {
+    const assets = Array.from({ length: 4 }, (_, i) => ({
+      kind: 'image', label: `图片${i + 1}`, filename: `hero-${i}.png`, browserPath: `/fixtures/hero-${i}.png`,
+    }));
+    const prepared = prepareJimengAgentAsk(page, {
+      workspace: '11718040705548',
+      assetId: ASSET_ID,
+      agentPrompt: `prompt text 资产编号：${ASSET_ID}`,
+      submit: false,
+      retry: 1,
+    }, assets);
+    return { prepared, assets };
+  }
+
+  it('prepares four images when the third card briefly becomes an empty slot after stability', async () => {
+    // Replay the slot observed immediately after the original settling wait.
+    const page = createOrchestrationPageMock({
+      uploadSnapshot: (count, poll) => ({
+        cards: imageUploadCards(count, { emptyLast: count === 3 && poll === 4 }),
+      }),
+    });
+    const { prepared, assets } = prepareImageSequence(page);
+
+    await expect(prepared).resolves.toMatchObject({
+      status: 'prepared', checkpointOk: true, submitted: false, submitRequestCount: 0,
+      retryUsed: 0, uploaded: assets.map((asset) => asset.filename),
+    });
+    expect(page.setFileInput.mock.calls.map(([files]) => files)).toEqual(assets.map((asset) => [asset.browserPath]));
+    expect(page.startNetworkCapture).not.toHaveBeenCalled();
+  });
+
+  it('continues to the next upload when the picker confirms images hidden by the compact dock', async () => {
+    // The last preview is replaced after every upload beyond the second.
+    // Probe the same ordered aliases before attaching image 4 and at the final gate.
+    const pickerReferences = vi.fn((count) => Array.from({ length: count }, (_, i) => ({
+      label: `图片${i + 1}`, previewSrc: `blob:image-${i}`,
+    })));
+    const page = createOrchestrationPageMock({
+      uploadSnapshot: (count) => {
+        const cards = imageUploadCards(count + 1, { emptyLast: true });
+        const last = count - 1;
+        return { cards: count < 3 ? cards : [cards[0], { ...cards[last], dataIndex: '1' }, { ...cards[count], dataIndex: '2' }] };
+      },
+      pickerReferences,
+    });
+    const { prepared, assets } = prepareImageSequence(page);
+    await expect(prepared).resolves.toMatchObject({
+      status: 'prepared', checkpointOk: true, submitted: false, retryUsed: 0,
+      uploaded: assets.map(({ filename }) => filename),
+    });
+    expect(pickerReferences.mock.calls).toEqual([[3], [4]]);
+    expect(page.setFileInput.mock.calls.map(([files]) => files)).toEqual(assets.map((asset) => [asset.browserPath]));
+    expect(page.startNetworkCapture).not.toHaveBeenCalled();
+  });
+
+  it('stops on a moderation alert shown after stability without uploading that image again', async () => {
+    // The alert arrives while the third card is turning back into a slot.
+    const page = createOrchestrationPageMock({
+      uploadSnapshot: (count, poll) => {
+        const rejected = count === 3 && poll >= 4;
+        return {
+          cards: imageUploadCards(count, { emptyLast: rejected }),
+          alerts: rejected ? [{ text: '素材审核未通过' }] : [],
+        };
+      },
+    });
+    const { prepared } = prepareImageSequence(page);
+
+    await expect(prepared).rejects.toThrow('Jimeng rejected 图片3 (hero-2.png): 素材审核未通过');
+    expect(page.setFileInput).toHaveBeenCalledTimes(3);
+    expect(page.startNetworkCapture).not.toHaveBeenCalled();
   });
 
   it('recovers from a transient navigation rejection before preparing', async () => {

@@ -455,11 +455,13 @@ The panel is closed before uploading or typing.
 
 ### Content checkpoint (after prompt is filled)
 
-- Reference card count matches uploaded assets (dock reference strip only;
-  empty upload slots kept from a restored draft are excluded). Current Jimeng
-  may collapse a long strip to a first/last "more" entry; the checkpoint
-  treats that visible proxy as valid only when all expected rich mentions are
-  committed.
+- The dock reference count excludes empty upload slots. For the compact
+  dock without a "more" entry, if the dock undercounts an image-only set,
+  verify the full `@` picker against the labels and preview sources already
+  acknowledged by this run. Recheck before attaching the next file and require
+  each rich chip to match its image's preview source at the final checkpoint.
+  The existing fallback for the explicit "more" entry still requires the
+  expected rich mentions to be committed.
 - Rich mention count/order matches the prompt
 - No raw `@` leftovers and no open mention menu
 - Prompt line structure matches the assembled agent prompt
