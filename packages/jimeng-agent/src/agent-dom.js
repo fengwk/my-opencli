@@ -290,10 +290,11 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
   // Always start with a fresh reload: chat history + leftover reference cards
   // are otherwise invisible to clearReferenceAssets (X only on hover) and
   // would inflate the referenceCount for the next upload.
-  await openWorkspace(page, workspaceUrl);
+  let workspaceTarget = await openWorkspace(page, workspaceUrl);
 
   while (true) {
     try {
+      await ensureGenerateTabVisible(page, workspaceUrl, workspaceTarget);
       await waitForAgentSurface(page);
       if (process.env.OPENCLI_JIMENG_SURFACE_VERBOSE) {
         const s = await probeJimengAgentSurface(page);
@@ -309,12 +310,16 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
       await runPreInputControlsCheck(page, preference);
       await closeVisiblePreferenceTooltip(page);
       await uploadReferenceAssets(page, preparedAssets, uploads, startAssetIndex);
+      if (preparedAssets.length) await ensureGenerateTabVisible(page, workspaceUrl, workspaceTarget);
       // Jimeng may insert an uploaded reference chip at the document start.
       // Match the established flow: clear that platform-added draft state
       // before writing the canonical prompt and its explicit @ mentions.
       await clearComposer(page, 'clear-after-upload');
       await fillPromptWithRichMentions(page, canonical.agentPrompt, preparedAssets, mentionDebug);
 
+      // If activation re-renders the draft, validate its contents afterwards,
+      // never switch tabs or replay a click as part of submit/ACK recovery.
+      await ensureGenerateTabVisible(page, workspaceUrl, workspaceTarget);
       const checkpoint = await runContentCheckpoint(
         page,
         canonical.agentPrompt,
@@ -353,11 +358,11 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
       };
     } catch (err) {
       const failure = normalizePreparationError(err, uploads.length);
-      const surface = await probeJimengAgentSurface(page).catch(() => ({
-        ready: false,
-        fileInputCount: 0,
-        uploadTileCount: 0,
-      }));
+      // Only an upload resume needs surface evidence. A tab-identity failure,
+      // in particular, must not read the editor on an unverified target.
+      const surface = failure.phase === 'upload' && failure.retryable && retriesUsed < (canonical.retry ?? 0)
+        ? await probeJimengAgentSurface(page).catch(() => null)
+        : null;
 
       // Clear-path failures: always hard-reload (not soft same-URL skip).
       if (
@@ -370,7 +375,7 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
         priorInPlaceRetry = false;
         startAssetIndex = 0;
         uploads.splice(0);
-        await openWorkspace(page, workspaceUrl);
+        workspaceTarget = await openWorkspace(page, workspaceUrl);
         continue;
       }
 
@@ -426,7 +431,7 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
       priorInPlaceRetry = false;
       startAssetIndex = 0;
       uploads.splice(0);
-      await openWorkspace(page, workspaceUrl);
+      workspaceTarget = await openWorkspace(page, workspaceUrl);
     }
   }
 }
@@ -803,7 +808,7 @@ export async function openWorkspace(page, workspaceUrl) {
     }
     try {
       await page.goto(workspaceUrl);
-      return;
+      return page.getActivePage?.();
     } catch (error) {
       if (!/Navigation rejected/i.test(describeError(error))) throw error;
       lastError = error;
@@ -813,6 +818,61 @@ export async function openWorkspace(page, workspaceUrl) {
     `JIMENG_NAVIGATION_FAILED: ${describeError(lastError)}`,
     `No generation was submitted. The automation tab rejected the Jimeng workspace navigation ${WORKSPACE_NAVIGATION_ATTEMPTS} times in a row; reload the visible Jimeng workspace manually, then retry.`,
   );
+}
+
+/**
+ * A foreground window can still be showing the status tab. Activate only the
+ * target bound by goto(), never a tab found by index, title or matching URL.
+ * An unreadable document during navigation is not evidence that it is hidden.
+ */
+export async function ensureGenerateTabVisible(page, workspaceUrl, targetId) {
+  const probe = `(() => {
+    const expected = new URL(${JSON.stringify(workspaceUrl)});
+    const current = new URL(location.href);
+    if (current.origin !== expected.origin || current.pathname !== expected.pathname
+      || current.searchParams.get('workspace') !== expected.searchParams.get('workspace')
+      || current.searchParams.get('type') !== expected.searchParams.get('type')) return 'wrong-workspace';
+    return document.visibilityState;
+  })()`;
+  const failure = (reason) => {
+    const err = phaseError('tab-visibility', `Jimeng Generate: ${reason}.`,
+      'Check the assigned workspace tab and Browser Bridge connection; restore the window if minimized.');
+    err.retryable = false;
+    return err;
+  };
+  // Older fixed-page drivers may lack identity/selection support. Never
+  // guess a target for them; a visible document on the expected route is OK.
+  if (typeof page.getActivePage === 'function' && (typeof targetId !== 'string' || !targetId)) {
+    throw failure('no bound Generate target after navigation');
+  }
+  const settleMs = 2_000;
+  let selected = false;
+  let deadline = Date.now() + settleMs;
+  for (;;) {
+    if (page.getActivePage?.() !== targetId) throw failure('bound page target changed');
+    const state = await page.evaluate(probe).catch(() => null);
+    if (page.getActivePage?.() !== targetId) throw failure('bound page target changed');
+    if (state === 'visible') return;
+    if (state === 'hidden' && !selected) {
+      if (typeof targetId !== 'string' || !targetId || typeof page.selectTab !== 'function') {
+        throw failure('no bound selectable target for the hidden tab');
+      }
+      try {
+        await page.selectTab(targetId);
+      } catch {
+        throw failure('could not select the bound tab');
+      }
+      selected = true;
+      deadline = Date.now() + settleMs;
+      continue; // A successful select is not proof that Chrome has made the document visible.
+    }
+    if (Date.now() >= deadline) {
+      if (state === 'hidden') throw failure('bound tab still hidden after selection');
+      if (state === 'wrong-workspace') throw failure('requested workspace is not open in the bound tab');
+      throw failure('could not read the bound tab visibility');
+    }
+    await page.sleep(0.2);
+  }
 }
 
 async function waitForAgentSurface(page, timeoutMs = 25_000) {
@@ -1419,7 +1479,7 @@ async function assertMediaReferenceVisibility(page, assets, startAssetIndex) {
   const err = phaseError(
     'upload',
     `Jimeng cannot upload ${labels} while the browser tab is hidden: the site decodes local media metadata before uploading, and Chrome stops media loading in hidden tabs, so no reference card can appear.`,
-    'Retry with a foreground browser window (opencli jimeng-agent video ... --window foreground) or keep the automation window visible and unminimized. Image references are unaffected by window visibility.',
+    'Retry with a foreground browser window (opencli jimeng-agent video ... --window foreground) or keep the automation window visible and unminimized.',
   );
   err.nonRetryable = true;
   throw err;

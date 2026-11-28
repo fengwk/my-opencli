@@ -2,6 +2,12 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.76
+
+- Fix `jimeng-agent video` failing on native input when a status check leaves the history tab selected. The plugin selects only its own hidden Generate tab and verifies the workspace and visibility before continuing; it does not look for a similarly named tab or replay a submission.
+- Verified with two local fixture tabs through the real OpenCLI Browser Bridge: navigating back to the leased URL alone left the draft hidden; after the fix, native input reached the draft and the history tab stayed untouched. No Jimeng generation was submitted for this check.
+- All six plugin versions are aligned at `0.1.76`. Only Jimeng Generate behavior changed. Update the installed plugin on Hub and refresh the command catalog; no Hub, CLI or Bridge upgrade is required for this fix.
+
 ## v0.1.75
 
 - Add browser-only `slack-image generate` and `wait`. Both use the Slack account signed in to the selected Chrome profile, without a Slack App, token configuration or cookie export. `wait` recovers images from the target Bot's first image-bearing reply in the original thread without sending a message. Omit `--op` on Hub; use the execution resources instead.

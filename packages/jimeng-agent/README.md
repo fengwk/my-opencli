@@ -407,21 +407,21 @@ visible UI, and no file chooser is intercepted at the browser-protocol level.
 The reference card remove control is likewise resolved through both contracts
 (`[data-reference-remove-button="true"]` or `.remove-button-*`).
 
-### Window visibility (video/audio references)
+### Window and tab visibility
 
-Jimeng resolves a video/audio reference from **local** media metadata before it
-uploads it: it creates a `blob:` URL for the assigned file and waits for a
-hidden `<video>` element to report duration/size. Chrome stops media loading in
-a hidden document, so in a background tab the site stalls right after the local
-preview URL — no card appears, no request leaves the page, and the run would
-otherwise report a misleading "no reference card" timeout. Images only need a
-bitmap decode and upload fine either way.
+`video` reuses its Generate tab; `status` can leave a separate history tab
+selected in the same window. A foreground window does not guarantee a visible
+Generate tab. Before preparation, after reference uploads and before the final
+content check, the adapter verifies the requested workspace and document
+visibility. If the Generate tab is hidden, it selects only the target ID
+bound by workspace navigation and waits until that same tab reports `visible`.
+It never chooses a tab by title, URL match or position. If verification fails,
+the run stops before submission rather than guessing or retrying generation.
 
-`video` therefore requests a **foreground** window (`defaultWindowMode:
-'foreground'`). An explicit `--window background` still wins for image-only
-drafts. `uploadReferenceAssets` refuses a video/audio upload while the document
-reports `hidden` (fail-fast, before any file is assigned) instead of waiting out
-the upload budget.
+All drafts need native input, even when they only use images. Video/audio
+uploads also need Chrome to decode local media metadata in a visible document.
+The default remains `--window foreground`. An explicit `--window background`
+still controls the window preference; it does not waive the tab visibility check.
 
 Each `video` run auto-generates a 16-char hex `asset-id`, embeds `资产编号：<id>` into
 the agent prompt, and returns it in the CLI result for later `status --search-key`.

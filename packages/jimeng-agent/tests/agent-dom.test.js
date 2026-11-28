@@ -1760,7 +1760,9 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
 
   function createOrchestrationPageMock({
     networkEntries = [],
-    visibilityState = null,
+    mediaVisibility = null,
+    tabVisibility = () => 'visible',
+    tabLocation = (url) => url,
     uploadSnapshot = null,
     pickerReferences = null,
   } = {}) {
@@ -1770,13 +1772,15 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
     let pickerOpen = false;
     let submitAttempts = 0;
     let captureReadCount = 0;
-    let visibilityProbes = 0;
+    let mediaVisibilityProbes = 0;
     const clicks = [];
     const openWorkspaceCalls = [];
     let simulatedTime = 1_000_000;
     vi.spyOn(Date, 'now').mockImplementation(() => simulatedTime);
 
     const page = {
+      getActivePage: vi.fn(() => 'leased-generate'),
+      selectTab: vi.fn(async () => {}),
       goto: vi.fn(async (url) => {
         openWorkspaceCalls.push(url);
       }),
@@ -1823,10 +1827,16 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
           return { ok: true, selector: '#reference-upload' };
         }
         if (uploadSnapshot && expr.includes('const registry = Object.create(null)')) return [];
-        // Reference-kind visibility gate (only media references probe this).
+        // The workspace probe runs on the leased page; the media-decode probe
+        // happens later, just before uploads, when visibility can have changed.
         if (expr === 'document.visibilityState') {
-          visibilityProbes += 1;
-          return visibilityState;
+          mediaVisibilityProbes += 1;
+          return mediaVisibility;
+        }
+        if (expr.includes('document.visibilityState')) {
+          return Function('document', 'location', `return ${expr}`)(
+            { visibilityState: tabVisibility() }, { href: tabLocation(openWorkspaceCalls.at(-1)) },
+          );
         }
         // Surface probe
         if (expr.includes('FILE_INPUT_SELECTOR') || expr.includes('dockScope') || (expr.includes('editors') && expr.includes('fileInputs'))) {
@@ -1886,7 +1896,7 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
       get clicks() { return clicks; },
       get openWorkspaceCalls() { return openWorkspaceCalls; },
       get submitAttempts() { return submitAttempts; },
-      get visibilityProbes() { return visibilityProbes; },
+      get mediaVisibilityProbes() { return mediaVisibilityProbes; },
     };
     return page;
   }
@@ -1944,6 +1954,7 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
       submitRequestCount: 0,
     });
     expect(page.clicks.some((c) => c.includes('submit'))).toBe(false);
+    expect(page.selectTab).not.toHaveBeenCalled(); // Already visible: leave tab selection alone.
   });
 
   function imageUploadCards(count, { emptyLast = false } = {}) {
@@ -2161,8 +2172,8 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
     expect(page.openWorkspaceCalls.length).toBeGreaterThan(1);
   });
 
-  it('refuses video/audio references when the tab is hidden, before any file is assigned', async () => {
-    const page = createOrchestrationPageMock({ visibilityState: 'hidden' });
+  it('refuses video/audio references when the tab becomes hidden before media decoding', async () => {
+    const page = createOrchestrationPageMock({ mediaVisibility: 'hidden' });
 
     try {
       await prepareJimengAgentAsk(page, {
@@ -2185,35 +2196,90 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
       expect(err.hint).toContain('--window foreground');
       expect(err.hint).toContain('No generation was submitted');
     }
-    expect(page.visibilityProbes).toBe(1);
+    expect(page.mediaVisibilityProbes).toBe(1);
     // A hidden tab can never acknowledge the reference, so no file is offered.
     expect(page.setFileInput).not.toHaveBeenCalled();
   });
 
-  it('keeps hidden image-only drafts on the normal upload path', async () => {
-    const page = createOrchestrationPageMock({ visibilityState: 'hidden' });
+  const draft = {
+    workspace: '11718040705548', assetId: ASSET_ID, agentPrompt: `prompt text 资产编号：${ASSET_ID}`,
+    submit: false, retry: 0,
+  };
+
+  it('reactivates only the leased Generate tab and waits for visibility before native input', async () => {
+    // Status is the active tab. Selecting the draft is acknowledged before
+    // its document becomes visible; the first native key must wait for both.
+    let selected = false;
+    let readsAfterSelect = 0;
+    let visible = false;
+    const page = createOrchestrationPageMock({
+      tabVisibility: () => {
+        if (selected && ++readsAfterSelect >= 2) visible = true;
+        return visible ? 'visible' : 'hidden';
+      },
+      uploadSnapshot: (count) => ({ cards: imageUploadCards(count) }),
+    });
+    page.selectTab.mockImplementation(async (id) => { selected = id === 'leased-generate'; });
+    page.nativeKeyPress.mockImplementation(async () => {
+      if (!visible) throw new Error('Native input requires a visible browser page');
+    });
     const [image] = mediaAssets();
+    await expect(prepareJimengAgentAsk(page, draft, [image])).resolves.toMatchObject({
+      status: 'prepared', retryUsed: 0, submitted: false, uploaded: [image.filename],
+    });
+    expect(page.selectTab.mock.calls).toEqual([['leased-generate']]);
+    expect(page.mediaVisibilityProbes).toBe(0); // Image upload itself still does not probe media decoding.
+    expect(page.startNetworkCapture).not.toHaveBeenCalled();
+  });
 
-    let message = '';
-    try {
-      await prepareJimengAgentAsk(page, {
-        workspace: '11718040705548',
-        assetId: ASSET_ID,
-        agentPrompt: `prompt text 资产编号：${ASSET_ID}`,
-        submit: false,
-        retry: 0,
-      }, [image]);
-    } catch (err) {
-      message = String(err?.message || '');
-    }
+  it.each([
+    ['unreadable', /could not read.*visibility/i, 0],
+    ['unbound', /no bound.*target/i, 0],
+    ['select rejected', /could not select.*bound/i, 1],
+    ['stays hidden', /still hidden/i, 1],
+    ['binding changed', /target changed/i, 1],
+    ['history route', /requested workspace is not open/i, 0],
+  ])('stops before editing or submitting when tab verification fails: %s', async (scenario, reason, selections) => {
+    // A failed read is not evidence of a hidden tab. A stale/missing identity
+    // is never recovered by index or by finding another tab in this workspace.
+    const page = createOrchestrationPageMock({
+      tabVisibility: () => {
+        if (scenario === 'unreadable') throw new Error('probe failed');
+        return scenario === 'history route' ? 'visible' : 'hidden';
+      },
+      tabLocation: url => scenario === 'history route' ? `${url}&type=video` : url,
+    });
+    if (scenario === 'unbound') page.getActivePage.mockReturnValue(undefined);
+    if (scenario === 'select rejected') page.selectTab.mockRejectedValue(new Error('target gone'));
+    if (scenario === 'binding changed') page.selectTab.mockImplementation(async () => {
+      page.getActivePage.mockReturnValue('history-target');
+    });
+    await expect(prepareJimengAgentAsk(page, { ...draft, submit: true, retry: 2 }, [])).rejects.toThrow(reason);
+    expect(page.selectTab.mock.calls).toEqual(selections ? [['leased-generate']] : []);
+    expect(page.goto).toHaveBeenCalledTimes(1);
+    expect(page.nativeKeyPress).not.toHaveBeenCalled();
+    expect(page.setFileInput).not.toHaveBeenCalled();
+    expect(page.clicks).toEqual([]);
+    expect(page.startNetworkCapture).not.toHaveBeenCalled();
+  });
 
-    expect(message).not.toContain('hidden');
-    // Image uploads never depend on media decoding, so no probe is needed.
-    expect(page.visibilityProbes).toBe(0);
+  it('does not submit if the draft becomes hidden during preparation and cannot be reactivated', async () => {
+    // The first focus check passes; the one before the final content gate
+    // must not trust an earlier visible state or start a second paid attempt.
+    const page = createOrchestrationPageMock({ tabVisibility: () =>
+      page.nativeType.mock.calls.length ? 'hidden' : 'visible',
+    });
+    await expect(prepareJimengAgentAsk(page, { ...draft, submit: true, retry: 1 }, []))
+      .rejects.toThrow(/still hidden/i);
+    expect(page.nativeType).toHaveBeenCalled();
+    expect(page.goto).toHaveBeenCalledTimes(1);
+    expect(page.selectTab.mock.calls).toEqual([['leased-generate']]);
+    expect(page.startNetworkCapture).not.toHaveBeenCalled();
+    expect(page.submitAttempts).toBe(0);
   });
 
   it('leaves visible tabs on the normal upload path for media references', async () => {
-    const page = createOrchestrationPageMock({ visibilityState: 'visible' });
+    const page = createOrchestrationPageMock({ mediaVisibility: 'visible' });
 
     let message = '';
     try {
@@ -2228,7 +2294,7 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
       message = String(err?.message || '');
     }
 
-    expect(page.visibilityProbes).toBe(1);
+    expect(page.mediaVisibilityProbes).toBe(1);
     expect(message).not.toContain('while the browser tab is hidden');
   });
 });

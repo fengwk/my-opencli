@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   clearCanvasV0References,
@@ -248,8 +248,18 @@ describe('jimeng-agent canvas-v0 create flow', () => {
         : undefined)],
     ]);
 
-    await expect(waitForCanvasV0Surface(page, 1)).rejects.toThrow(/Legacy canvas surface never became ready/);
-    expect(page.calls.evaluate.length).toBeGreaterThan(0);
+    // Exercise one unsuccessful probe without racing a 1 ms wall-clock deadline on CI.
+    let now = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    page.sleep = async seconds => { now += seconds * 1000; };
+    try {
+      await expect(waitForCanvasV0Surface(page, 1)).rejects.toThrow(
+        `Legacy canvas surface never became ready (href=${JIMENG_CANVAS_V0_URL}/${PROJECT_ID}`,
+      );
+      expect(page.calls.evaluate).toHaveLength(1);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('accepts a fresh canvas whose 对话 panel is still closed', async () => {
