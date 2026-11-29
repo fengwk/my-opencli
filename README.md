@@ -2,6 +2,13 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.77
+
+- Fix `slack-image` missing an image reply that Slack had already posted. A tab can show a different Thread in the side panel while the address and reply button are correct, so the old wait only re-clicked until its 300-second limit. The plugin now opens the exact Thread URL, clicks the reply button once, and reloads that exact URL once if another Thread is still shown. The 8-second polling and 300-second reply limit are unchanged, and the prompt is never resent.
+- Check the composer before `slack-image generate` clicks Send. In one page task it verifies the visible tab, DM, account, draft, attachments and exactly one enabled Send button, then clicks at most once. If a check fails it sends nothing and reports why. It never overwrites a draft it did not create, and re-enters its own unchanged draft at most once before uploading attachments. The page state behind the earlier "Send not ready" timeout could not be reproduced, so this is a fail-closed guard, not a proven root-cause fix.
+- Verified with read-only `slack-image wait` on two earlier failing Threads, three runs each: all succeeded in 16-19 seconds with identical image hashes per Thread, each recovering through the reload. A read-only inspection of a real Bot DM passed the new composer checks. No Slack message was sent, and Send recovery is covered by unit tests only.
+- All six plugin versions are aligned at `0.1.77`. Only `slack-image` behavior changed. Update the installed plugin on Hub and refresh the command catalog; no Hub, CLI or Bridge upgrade is required.
+
 ## v0.1.76
 
 - Fix `jimeng-agent video` failing on native input when a status check leaves the history tab selected. The plugin selects only its own hidden Generate tab and verifies the workspace and visibility before continuing; it does not look for a similarly named tab or replay a submission.
