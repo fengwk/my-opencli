@@ -1,4 +1,5 @@
 import { readBrowserImage } from './browser-file.js';
+import { activateOwnTab } from './browser-tab.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 
@@ -8,6 +9,8 @@ const TS = /^\d{1,16}\.\d{6}$/;
 const ROUTE_MS = 20_000;
 const REPLY_MS = 300_000;
 const POLL_MS = 8000;
+const THREAD_SETTLE_MS = 3000;
+const UI_POLL_MS = 350;
 
 function slackUrl(input) {
   try {
@@ -52,7 +55,7 @@ function threadRoute(target, ts) {
 }
 
 // Runs only in the selected browser tab. Reads visible Slack UI, never credentials or app internals.
-function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fileId }) {
+function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fileId, url, stop, openedDocument, oldDocument }) {
   const qa = (root, name) => root.querySelector(`[data-qa="${name}"]`);
   const all = (root, query) => [...root.querySelectorAll(query)];
   const nameKey = text => (text ?? '').trim().replace(/^@/, '').toLowerCase();
@@ -60,6 +63,10 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
   const route = location.origin === 'https://app.slack.com' && location.pathname.match(/^\/client\/(T[A-Z0-9]+)(?:\/([A-Z][A-Z0-9]+))?\/?$/);
   if (!route) return { state: 'loading' };
   const [, teamId, channelId] = route;
+  if (url && (teamId !== expected.teamId || (channelId && channelId !== expected.channelId) ||
+    location.searchParams.getAll('thread_ts').some(ts => ts !== messageTs) ||
+    location.searchParams.getAll('cid').some(id => id !== expected.channelId))) return { state: 'mismatch' };
+  if (url && !channelId) return { state: 'loading' };
   const avatars = all(document, '[data-qa="user-button"] img').filter(visible);
   let userId;
   if (avatars.length === 1) {
@@ -80,9 +87,11 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
       .map(row => row.getAttribute('data-qa-channel-sidebar-channel-id')).filter(id => /^D[A-Z0-9]+$/.test(id)) : [];
     return { state: 'context', ...target, appTab, matches: [...new Set(matches)] };
   }
-  if (channelId !== expected.channelId || teamId !== expected.teamId || userId !== expected.userId || !appTab || nameKey(botName) !== nameKey(expected.botName)) {
-    return { state: 'mismatch' };
-  }
+  if (channelId !== expected.channelId || teamId !== expected.teamId || userId !== expected.userId ||
+    (botName && nameKey(botName) !== nameKey(expected.botName))) return { state: 'mismatch' };
+  if (!appTab || !botName) return { state: url ? 'loading' : 'mismatch' };
+  if (url && location.href !== url) return { state: 'route' };
+  if (oldDocument !== undefined && performance.timeOrigin === oldDocument) return { state: 'loading' };
   const pane = qa(document, 'message_pane');
   const rowId = ts => `message-list_${ts}`;
   const tsPattern = /^\d{1,16}\.\d{6}$/;
@@ -102,26 +111,37 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
 
   const prefix = `${channelId}-${messageTs}-thread-list-Thread_`;
   const panel = qa(document, 'threads_flexpane');
+  const rows = panel ? all(panel, '[data-qa="virtual-list-item"][id]') : [];
   const root = document.getElementById(`${prefix}${messageTs}`);
   if (!root || !panel?.contains(root)) {
     const primaryRoot = document.getElementById(rowId(messageTs));
-    if (action === 'thread' && primaryRoot && pane?.contains(primaryRoot) && authorId(sender(primaryRoot)) === userId) {
-      const open = qa(primaryRoot, 'reply_bar');
-      if (visible(open)) return { state: 'openable' };
+    const primaryAuthor = primaryRoot && pane?.contains(primaryRoot) && authorId(sender(primaryRoot));
+    if (primaryAuthor && primaryAuthor !== userId) return { state: 'wrong-author' };
+    const button = primaryAuthor === userId ? qa(primaryRoot, 'reply_bar') : null;
+    const openable = !!visible(button);
+    const stale = rows.some(row => /^D[A-Z0-9]+-\d{1,16}\.\d{6}-thread-list-Thread_\d{1,16}\.\d{6}$/.test(row.id) && !row.id.startsWith(prefix));
+    const reloadable = stale || (openedDocument !== undefined && openedDocument === performance.timeOrigin);
+    if (action === 'open' && openable && Date.now() < stop) {
+      button.click();
+      return { state: 'opened', documentOrigin: performance.timeOrigin };
     }
-    if (action === 'open') {
-      const button = primaryRoot && pane?.contains(primaryRoot) && authorId(sender(primaryRoot)) === userId && qa(primaryRoot, 'reply_bar');
-      if (visible(button)) { button.click(); return { state: 'opened' }; }
+    if (action === 'reload' && reloadable && Date.now() < stop) {
+      // Acknowledge the one-shot action before unloading, and recheck the exact route at execution.
+      setTimeout(() => { if (location.href === url && Date.now() < stop) location.reload(); }, 0);
+      return { state: 'reloading', documentOrigin: performance.timeOrigin };
     }
-    return { state: 'pending' };
+    return { state: stale ? 'stale' : 'missing', openable, reloadable };
   }
-  if (authorId(sender(root)) !== userId) return { state: 'wrong-author' };
+  const rootAuthor = authorId(sender(root));
+  if (!rootAuthor) return { state: 'loading' };
+  if (rootAuthor !== userId) return { state: 'wrong-author' };
+  if (action === 'open' || action === 'reload') return { state: 'matched' };
   let author;
   // Compact replies omit the author only in adjacent rows of the same sender group.
-  for (const row of all(panel, '[data-qa="virtual-list-item"][id]')) {
+  for (const row of rows) {
     if (!row.id.startsWith(prefix)) continue;
     const ts = row.id.slice(prefix.length);
-    if (row === root || !tsPattern.test(ts)) { author = undefined; continue; }
+    if (ts === messageTs || !tsPattern.test(ts)) { author = undefined; continue; }
     const who = sender(row);
     if (who) {
       const id = authorId(who);
@@ -141,12 +161,12 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
     if (links.length !== 1) return { state: 'no-download' };
     return { state: 'download-ready', url: links[0].href };
   }
-  return { state: 'pending' };
+  return { state: 'matched' };
 }
 
 async function inspect(page, args) {
   const js = `(${slackUi})(${JSON.stringify(args)})`;
-  return args.action === 'open' ? page.evaluateOnce(js) : page.evaluate(js);
+  return args.action === 'open' || args.action === 'reload' ? page.evaluateOnce(js) : page.evaluate(js);
 }
 
 function verify(state) {
@@ -162,12 +182,6 @@ async function until(deadline, interval, probe) {
     if (remaining > 0) await delay(Math.min(interval, remaining));
   }
   return null;
-}
-
-async function activateOwnTab(page) {
-  // A warm Hub tab may be hidden. Only activate the exact target already assigned to this Page.
-  const id = page.getActivePage?.();
-  if (id && await page.evaluate('document.visibilityState') === 'hidden') await page.selectTab(id);
 }
 
 async function goto(page, url) {
@@ -232,38 +246,64 @@ export async function confirmBrowserSend(page, target, requestId, deadline) {
 export async function openLinkedDm(page, reference, deadline) {
   const stop = Math.min(deadline, Date.now() + ROUTE_MS);
   await goto(page, reference.url);
-  const target = await uiContext(page, stop, s => s.channelId === reference.channelId && (!reference.teamId || s.teamId === reference.teamId) && s.appTab && s.botName);
-  // Slack's workspace redirect can lose the scroll anchor. The app route restores it.
-  if (!reference.teamId) await goto(page, threadRoute(target, reference.messageTs));
-  return target;
+  return uiContext(page, stop, s => s.channelId === reference.channelId && (!reference.teamId || s.teamId === reference.teamId) && s.appTab && s.botName);
 }
 
 export async function waitForReply(page, target, messageTs, deadline) {
   const started = Date.now();
   const stop = Math.min(deadline, started + REPLY_MS);
-  const result = await until(stop, POLL_MS, async () => {
-    const args = { expected: target, messageTs };
-    let state = await inspect(page, { ...args, action: 'thread' });
+  const url = threadRoute(target, messageTs);
+  const args = { expected: target, messageTs, url, stop };
+  let navigated = false;
+  let tapped = false;
+  let reloaded = false;
+  let openedDocument;
+  let oldDocument;
+  let matched = false;
+  let settleUntil = started + THREAD_SETTLE_MS;
+
+  while (Date.now() < stop) {
+    const state = await inspect(page, { ...args, action: 'thread', openedDocument, oldDocument });
     verify(state);
-    if (state?.state === 'openable') {
-      await activateOwnTab(page);
-      await inspect(page, { ...args, action: 'open' });
-      await delay(350);
-      state = await inspect(page, { ...args, action: 'thread' });
-      verify(state);
+    if (Date.now() >= stop) break;
+    if (state?.state === 'images') return state;
+    matched = state?.state === 'matched';
+    if (state?.state === 'route' && !navigated && !reloaded) {
+      // A workspace permalink redirect (or a fresh send) can leave us on the plain DM.
+      navigated = true;
+      await goto(page, url);
+      settleUntil = Date.now() + THREAD_SETTLE_MS;
+      continue;
     }
-    return state?.state === 'images' ? state : null;
-  });
-  if (!result) throw new TimeoutError('Waiting for the first Slack image reply', Math.ceil((Date.now() - started) / 1000),
-    'The Bot may still be working, or Slack has not displayed the original Thread.');
-  return result;
+    if (!reloaded && Date.now() >= settleUntil) {
+      const action = !tapped && state?.openable ? 'open' : state?.reloadable ? 'reload' : null;
+      if (action) {
+        await activateOwnTab(page);
+        if (Date.now() >= stop) break;
+        if (action === 'open') tapped = true;
+        else reloaded = true;
+        const result = await inspect(page, { ...args, action, openedDocument });
+        verify(result);
+        if (result?.state === 'opened') openedDocument = result.documentOrigin;
+        // Do not trust rows from the document that is still waiting to unload.
+        if (result?.state === 'reloading') oldDocument = result.documentOrigin;
+        settleUntil = Date.now() + THREAD_SETTLE_MS;
+        continue;
+      }
+    }
+    const now = Date.now();
+    const interval = !matched && now < settleUntil ? Math.min(UI_POLL_MS, settleUntil - now) : POLL_MS;
+    if (now < stop) await delay(Math.min(interval, stop - now));
+  }
+  throw new TimeoutError('Waiting for the first Slack image reply', Math.ceil((Date.now() - started) / 1000),
+    matched ? 'The original Thread loaded, but the Bot has not posted an image reply yet.' : 'Slack did not display the verified original Thread.');
 }
 
 export async function downloadReplyFile(page, target, messageTs, replyTs, fileId, deadline) {
   const rowId = `${target.channelId}-${messageTs}-thread-list-Thread_${replyTs}`;
   await activateOwnTab(page);
   await page.hover(`[id="${rowId}"] [data-qa="message_file_image_thumbnail"][data-file-id="${fileId}"]`);
-  const args = { action: 'download', expected: target, messageTs, replyTs, fileId };
+  const args = { action: 'download', expected: target, messageTs, replyTs, fileId, url: threadRoute(target, messageTs) };
   const ready = await until(Math.min(deadline, Date.now() + 3000), 150, async () => {
     const state = await inspect(page, args);
     verify(state);

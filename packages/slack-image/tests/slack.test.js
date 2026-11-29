@@ -1,21 +1,31 @@
 import { load } from 'cheerio';
 import { runInNewContext } from 'node:vm';
-import { describe, expect, it, vi } from 'vitest';
-import { confirmBrowserSend, downloadReplyFile, openBotDm, parseMessageLink, waitForReply } from '../src/slack.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { confirmBrowserSend, downloadReplyFile, openBotDm, openLinkedDm, parseMessageLink, waitForReply } from '../src/slack.js';
 
 import { readBrowserImage } from '../src/browser-file.js';
 vi.mock('../src/browser-file.js', () => ({ readBrowserImage: vi.fn(async () => ({ name: 'image.png', bytes: Buffer.from('test') })) }));
+vi.mock('node:timers/promises', () => ({ setTimeout: ms => new Promise(resolve => setTimeout(resolve, ms)) }));
+afterEach(() => vi.useRealTimers());
 
 const target = { teamId: 'TTEST', channelId: 'DTEST', userId: 'UME', botName: 'dot' };
 const root = '1700000000.000001';
 const prefix = `DTEST-${root}-thread-list-Thread_`;
 const replyTs = '1700000000.000004';
 const dm = 'https://app.slack.com/client/TTEST/DTEST';
+const canonical = `${dm}?thread_ts=${root}&cid=DTEST`;
+const otherRoot = '1700000000.000009';
 const link = 'https://team.slack.com/archives/DTEST/p1700000000000001';
 const deadline = () => Date.now() + 4000;
 
-function browser(html) {
-  const $ = load(html);
+function browser(html, href = canonical) {
+  let $ = load(html);
+  const setHtml = html => { $ = load(html); };
+  const click = vi.fn();
+  const location = new URL(href);
+  const performance = { timeOrigin: 1 };
+  const reload = vi.fn();
+  location.reload = () => { performance.timeOrigin++; reload(location.href); };
   const wrap = node => node && ({
     get id() { return $(node).attr('id') ?? ''; },
     get textContent() { return $(node).text(); },
@@ -23,6 +33,7 @@ function browser(html) {
     classList: { contains: name => $(node).hasClass(name) },
     getAttribute: name => $(node).attr(name) ?? null,
     getClientRects: () => [{}],
+    click: () => click($(node).attr('data-qa')),
     querySelector: selector => wrap($(node).find(selector).get(0)),
     querySelectorAll: selector => $(node).find(selector).get().map(wrap),
     contains: other => $(other.node).parents().get().includes(node),
@@ -34,8 +45,9 @@ function browser(html) {
     getElementById: id => wrap($('[id]').get().find(node => $(node).attr('id') === id)),
     body: { appendChild() {} },
   };
-  const evaluate = async js => runInNewContext(js, { document, location: new URL(dm), URL, getComputedStyle: () => ({ visibility: 'visible' }) });
-  return { page: { evaluate, evaluateOnce: vi.fn(evaluate), goto: vi.fn(), hover: vi.fn() } };
+  const evaluate = async js => runInNewContext(js, { document, location, performance, setTimeout, Date, URL, getComputedStyle: () => ({ visibility: 'visible' }) });
+  const page = { evaluate: vi.fn(evaluate), evaluateOnce: vi.fn(evaluate), goto: vi.fn(async url => { location.href = url; }), hover: vi.fn() };
+  return { page, location, setHtml, click, reload };
 }
 
 const header = `<div data-qa="user-button"><img src="https://ca.slack-edge.com/TTEST-UME-avatar"></div>
@@ -49,6 +61,11 @@ ${row('1700000000.000002', sender('UOTHER', 'another-user') + image('F0'))}
 ${row('1700000000.000003', sender('UBOT', 'dot', true) + 'working')}
 ${row(replyTs, `<div data-qa="thread_compact_gutter" class="p-thread_compact_gutter_generic--adjacent"></div>${images}`)}
 ${row('1700000000.000005', sender('UBOT', 'dot', true) + image('F3'))}</div>`;
+const mainPrompt = `<div data-qa="message_pane"><div id="message-list_${root}">${sender('UME', 'me')}
+<button data-qa="reply_bar"></button></div></div>`;
+const emptyPanel = '<div data-qa="threads_flexpane"><div id="loading"></div></div>';
+const stalePanel = thread(image('FWRONG')).replaceAll(root, otherRoot);
+const freshNoReply = `<div data-qa="threads_flexpane">${row(root, sender('UME', 'me'))}</div>`;
 
 describe('browser-only Slack thread', () => {
   // Workspace archive links open their browser landing route; a reply cannot masquerade as the root.
@@ -66,6 +83,105 @@ describe('browser-only Slack thread', () => {
     await expect(waitForReply(page, target, root, deadline())).resolves.toEqual({ state: 'images', replyTs, botUserId: 'UBOT', ids: ['F1', 'F2'] });
   });
 
+  // The exact URL and a successful tap do not prove that the live panel changed Threads.
+  it('reloads a stale canonical Thread once and reads only the first Bot image in the fresh document', async () => {
+    vi.useFakeTimers();
+    const { page, setHtml, click, reload } = browser(header + mainPrompt + stalePanel);
+    const evaluateOnce = page.evaluateOnce.getMockImplementation();
+    page.evaluateOnce.mockImplementationOnce(evaluateOnce).mockImplementationOnce(async js => {
+      const result = await evaluateOnce(js);
+      setHtml(header + thread(image('FOLD'))); // Do not accept the old document while reload is queued.
+      return result;
+    });
+    reload.mockImplementationOnce(() => {
+      // The new document exists but the profile, then the root author, are still hydrating.
+      setHtml('');
+      setTimeout(() => setHtml(header + `<div data-qa="threads_flexpane">${row(root, '')}</div>`), 100);
+      setTimeout(() => setHtml(header + thread()), 500);
+    });
+    const result = waitForReply(page, target, root, Date.now() + 20_000);
+    await vi.runAllTimersAsync();
+    await expect(result).resolves.toMatchObject({ replyTs, ids: ['F1', 'F2'] });
+    expect(click).toHaveBeenCalledExactlyOnceWith('reply_bar');
+    expect(reload).toHaveBeenCalledExactlyOnceWith(canonical);
+    expect(page.evaluateOnce).toHaveBeenCalledTimes(2);
+    expect(page.goto).not.toHaveBeenCalled();
+  });
+
+  // The workspace permalink must verify its landing DM before the shared wait starts canonical recovery.
+  it('navigates once from the verified plain DM, then recovers an empty Thread panel after one failed tap', async () => {
+    vi.useFakeTimers();
+    const reference = parseMessageLink(link);
+    const { page, location, setHtml, click, reload } = browser(header + mainPrompt + emptyPanel, dm);
+    page.goto.mockImplementationOnce(async () => { location.href = dm; });
+    const verified = await openLinkedDm(page, reference, deadline());
+    reload.mockImplementationOnce(() => setHtml(header + thread()));
+    const result = waitForReply(page, verified, root, Date.now() + 20_000);
+    await vi.runAllTimersAsync();
+    await expect(result).resolves.toMatchObject({ ids: ['F1', 'F2'] });
+    expect(page.goto.mock.calls).toEqual([[reference.url], [canonical]]);
+    expect(click).toHaveBeenCalledExactlyOnceWith('reply_bar');
+    expect(reload).toHaveBeenCalledExactlyOnceWith(canonical);
+  });
+
+  // A proven root with no reply stays on the normal 8s cadence, with the 300s cap.
+  it('waits without reloading a fresh Thread whose Bot has not replied', async () => {
+    vi.useFakeTimers();
+    const { page } = browser(header + mainPrompt + freshNoReply);
+    const times = [];
+    const evaluate = page.evaluate.getMockImplementation();
+    const start = Date.now();
+    page.evaluate.mockImplementation(js => { times.push(Date.now() - start); return evaluate(js); });
+    const result = expect(waitForReply(page, target, root, start + 400_000)).rejects.toMatchObject({
+      message: expect.stringContaining('300s'), hint: expect.stringContaining('has not posted an image reply'),
+    });
+    await vi.runAllTimersAsync();
+    await result;
+    expect(times).toEqual(Array.from({ length: 38 }, (_, i) => i * 8000));
+    expect(page.goto).not.toHaveBeenCalled();
+    expect(page.evaluateOnce).not.toHaveBeenCalled();
+  });
+
+  // An empty shell alone is not a stale Thread; a reload that leaves stale rows is not replayed.
+  it.each([['empty shell', emptyPanel, 0], ['stale rows', stalePanel, 1]])('times out on %s with bounded recovery', async (_name, panel, attempts) => {
+    vi.useFakeTimers();
+    const { page, reload } = browser(header + panel);
+    const result = expect(waitForReply(page, target, root, Date.now() + 20_000)).rejects.toMatchObject({
+      hint: expect.stringContaining('did not display the verified original Thread'),
+    });
+    await vi.runAllTimersAsync();
+    await result;
+    expect(page.evaluateOnce).toHaveBeenCalledTimes(attempts);
+    expect(reload).toHaveBeenCalledTimes(attempts);
+  });
+
+  // If the tab is redirected after the one-shot acknowledgement, the deferred reload is a no-op.
+  it('does not reload if the route changes before the scheduled action runs', async () => {
+    vi.useFakeTimers();
+    const { page, location, reload } = browser(header + stalePanel);
+    const evaluateOnce = page.evaluateOnce.getMockImplementation();
+    page.evaluateOnce.mockImplementationOnce(async js => {
+      const result = await evaluateOnce(js);
+      location.href = canonical.replace(root, otherRoot);
+      return result;
+    });
+    const result = expect(waitForReply(page, target, root, Date.now() + 20_000)).rejects.toThrow(/changed the workspace, account, or Bot DM/);
+    await vi.runAllTimersAsync();
+    await result;
+    expect(page.evaluateOnce).toHaveBeenCalledOnce();
+    expect(reload).not.toHaveBeenCalled();
+    expect(page.goto).not.toHaveBeenCalled();
+  });
+
+  // Known account or Bot changes fail closed, even when the target prompt still appears in the DOM.
+  it.each([['account', header.replace('TTEST-UME', 'TTEST-UOTHER')], ['Bot', header.replace('>dot<', '>other<')]])('rejects a changed %s without touching the Thread', async (_name, otherHeader) => {
+    const { page } = browser(otherHeader + mainPrompt + stalePanel);
+    await expect(waitForReply(page, target, root, deadline())).rejects.toThrow(/changed the workspace, account, or Bot DM/);
+    expect(page.goto).not.toHaveBeenCalled();
+    expect(page.evaluateOnce).not.toHaveBeenCalled();
+  });
+
+  // A known wrong root author is not a transient hydration state.
   it('refuses a Thread with a root posted by another person', async () => {
     const { page } = browser(header + thread(image('F1'), 'UOTHER'));
     await expect(waitForReply(page, target, root, deadline())).rejects.toThrow(/logged into this Chrome profile/i);
@@ -80,7 +196,8 @@ describe('browser-only Slack thread', () => {
   });
 
   it('resolves the Bot name and activates only the assigned tab when it is hidden', async () => {
-    const { page } = browser(header);
+    const { page, location } = browser(header, dm);
+    page.goto.mockImplementationOnce(async () => { location.href = dm; });
     const evaluate = page.evaluate;
     page.evaluate = async js => js === 'document.visibilityState' ? 'hidden' : evaluate(js);
     page.getActivePage = () => 'assigned-tab';
