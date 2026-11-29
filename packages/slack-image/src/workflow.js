@@ -48,7 +48,7 @@ export async function generateImages(page, options) {
   try {
     await sendPrompt(page, { url, identity: target, prompt, uploads, deadline: Math.min(deadline, Date.now() + 65_000) });
   } catch (error) {
-    throw withHint(error, `Check the draft in ${url} before retrying.`);
+    throw withHint(error, `Open ${url} to confirm nothing was sent before retrying; the next run clears the composer itself.`);
   }
   let reference;
   try {
