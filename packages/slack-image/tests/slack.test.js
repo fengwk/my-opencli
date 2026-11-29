@@ -45,7 +45,15 @@ function browser(html, href = canonical) {
     getElementById: id => wrap($('[id]').get().find(node => $(node).attr('id') === id)),
     body: { appendChild() {} },
   };
-  const evaluate = async js => runInNewContext(js, { document, location, performance, setTimeout, Date, URL, getComputedStyle: () => ({ visibility: 'visible' }) });
+  // A browser Location has no searchParams. Give page code only the members the real one has.
+  const pageLocation = {
+    get href() { return location.href; },
+    get origin() { return location.origin; },
+    get pathname() { return location.pathname; },
+    get search() { return location.search; },
+    reload: () => location.reload(),
+  };
+  const evaluate = async js => runInNewContext(js, { document, location: pageLocation, performance, setTimeout, Date, URL, getComputedStyle: () => ({ visibility: 'visible' }) });
   const page = { evaluate: vi.fn(evaluate), evaluateOnce: vi.fn(evaluate), goto: vi.fn(async url => { location.href = url; }), hover: vi.fn() };
   return { page, location, setHtml, click, reload };
 }

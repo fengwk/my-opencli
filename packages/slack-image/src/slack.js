@@ -63,9 +63,11 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
   const route = location.origin === 'https://app.slack.com' && location.pathname.match(/^\/client\/(T[A-Z0-9]+)(?:\/([A-Z][A-Z0-9]+))?\/?$/);
   if (!route) return { state: 'loading' };
   const [, teamId, channelId] = route;
+  // A browser Location has no searchParams; parse the href.
+  const query = new URL(location.href).searchParams;
   if (url && (teamId !== expected.teamId || (channelId && channelId !== expected.channelId) ||
-    location.searchParams.getAll('thread_ts').some(ts => ts !== messageTs) ||
-    location.searchParams.getAll('cid').some(id => id !== expected.channelId))) return { state: 'mismatch' };
+    query.getAll('thread_ts').some(ts => ts !== messageTs) ||
+    query.getAll('cid').some(id => id !== expected.channelId))) return { state: 'mismatch' };
   if (url && !channelId) return { state: 'loading' };
   const avatars = all(document, '[data-qa="user-button"] img').filter(visible);
   let userId;
