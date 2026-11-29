@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
-import { AuthRequiredError, CommandExecutionError, SessionBusyError, SessionLeaseRevokedError, SessionRecoveringError, TimeoutError } from '@jackwener/opencli/errors';
+import { AuthRequiredError, CliError, CommandExecutionError, SessionBusyError, SessionLeaseRevokedError, SessionRecoveringError, TimeoutError } from '@jackwener/opencli/errors';
 import { activateOwnTab } from './browser-tab.js';
 
 const SLACK_ORIGIN = 'https://app.slack.com';
 const UPLOAD_MARKER = 'data-opencli-slack-upload';
 const POLL_MS = 500;
+const DISCARD_MS = 5_000;
 const WAITING = {
   'wait:composer': 'Slack did not show the DM composer.',
   'wait:prompt': 'Slack did not retain the expected prompt.',
@@ -110,6 +111,19 @@ function composerTask({ action, url, avatarPrefix, deadline, prompt, names, draf
     const text = editor.innerText;
     return { status: 'staged', draft: normalize(text) === normalize(prompt) ? text : null, markup: editor.innerHTML };
   }
+  if (action === 'discard') {
+    // inspect() already refused any other text, attachment, tab, DM or account. Remove only this run's draft.
+    const { editor } = state;
+    if (document.visibilityState !== 'visible') return 'wait:hidden';
+    editor.focus();
+    const focused = inspect();
+    if (typeof focused === 'string' || focused.editor !== editor || document.activeElement !== editor) return 'kept';
+    const selection = document.getSelection();
+    if (!selection) return 'kept';
+    selection.selectAllChildren(editor);
+    document.execCommand('delete');
+    return normalize(editor.innerText) === '' ? 'discarded' : 'kept';
+  }
   if (action === 'mark') {
     const [input] = state.inputs;
     if (state.inputs.length !== 1 || input.files.length || input.matches(':disabled') || (uploadCount > 1 && !input.multiple)) return 'upload';
@@ -135,7 +149,7 @@ function composerTask({ action, url, avatarPrefix, deadline, prompt, names, draf
 function fail(status) {
   const messages = {
     context: 'Could not verify the expected Slack DM composer. Open the correct Slack workspace in Chrome.',
-    draft: 'Slack contains a preexisting or changed draft. Check the draft in Slack before retrying.',
+    draft: 'Slack contains a preexisting or changed draft. If it starts with "请求编号", an earlier run left it; delete it in Slack and retry.',
     upload: 'Could not locate an empty Slack attachment input. Check the composer before retrying.',
     expired: 'Slack composer did not become ready before the deadline. Check the draft before retrying.',
   };
@@ -151,8 +165,33 @@ function checkDeadline(deadline, started, lastStatus) {
   }
 }
 
+function isLeaseError(error) {
+  return error instanceof SessionBusyError || error instanceof SessionRecoveringError || error instanceof SessionLeaseRevokedError;
+}
+
 function preserveLeaseError(error) {
-  if (error instanceof SessionBusyError || error instanceof SessionRecoveringError || error instanceof SessionLeaseRevokedError) throw error;
+  if (isLeaseError(error)) throw error;
+}
+
+// Slack syncs a composer draft to every signed-in client, so a leftover from a failed run would make every
+// later run on this DM refuse to start. Remove only the exact text this run typed, and only before any click.
+async function discardStaged(page, context, staged) {
+  try {
+    await activateOwnTab(page);
+    const result = await task(page, 'discard', { ...context, deadline: Date.now() + DISCARD_MS }, staged);
+    return result === 'discarded' || result === 'wait:prompt'; // An empty composer has nothing left to remove.
+  } catch {
+    return false;
+  }
+}
+
+async function reportDraft(page, context, staged, attached, error) {
+  if (isLeaseError(error)) return error; // This session no longer owns the tab; do not touch it.
+  const note = attached ? 'Attachments may be in the Slack composer, and this run did not remove them. Delete the draft before retrying.'
+    : await discardStaged(page, context, staged) ? 'No draft from this run remains in Slack.'
+      : 'This run could not safely remove the draft in the Slack composer. Check it before retrying.';
+  if (error instanceof CliError) error.hint = [error.hint, note].filter(Boolean).join(' ');
+  return error;
 }
 
 function task(page, action, context, props = {}) {
@@ -239,46 +278,61 @@ export async function sendPrompt(page, { url, identity, prompt, uploads = [], de
   const verified = await inspectEmptyComposer(page, { url, identity, deadline: Math.min(deadline, Date.now() + 20_000) });
   const context = { ...verified, deadline };
   const draftToken = randomUUID();
-  const { draft, markup } = await stageOnce(page, 'fill', context, { prompt, draftToken }, 'staged',
-    'Could not confirm input in Slack. Check the draft before retrying.');
-  const staged = { prompt, names: [], stagedDraft: draft };
-  const recovery = { ...staged, draftToken, stagedMarkup: markup };
-  if (await readReady(page, 'verifyStaged', context, recovery) === 'stalled') {
-    // Give Slack one poll to enable Send itself; only reapply an unchanged draft once.
-    await pause(deadline);
-    await activate(page, deadline);
-    const result = await stageOnce(page, 'recover', context, recovery, 'staged',
-      'Could not confirm recovery of the Slack draft. Check the draft before retrying.');
-    staged.stagedDraft = result.draft ?? draft;
-  }
-
-  if (uploads.length) {
-    // CDP is a separate RPC; scope it to the input just checked in the visible DM.
-    const marker = randomUUID();
-    await stageOnce(page, 'mark', context, { ...staged, marker, markerAttribute: UPLOAD_MARKER, uploadCount: uploads.length }, 'marked',
-      'Could not prepare the Slack attachment input. Check the draft before retrying.');
-    checkDeadline(deadline);
-    try {
-      await page.setFileInput(uploads.map(file => file.path), `input[${UPLOAD_MARKER}="${marker}"]`);
-    } catch (error) {
-      preserveLeaseError(error);
-      throw new CommandExecutionError('Could not confirm attachment upload to Slack. Check the draft before retrying.');
+  const staged = { prompt, names: [] };
+  let attached = false;
+  let ready;
+  // Nothing has been clicked in this block, so a failure here may leave only this run's own draft behind.
+  try {
+    const { draft, markup } = await stageOnce(page, 'fill', context, { prompt, draftToken }, 'staged',
+      'Could not confirm input in Slack. Check the draft before retrying.');
+    staged.stagedDraft = draft;
+    const recovery = { ...staged, draftToken, stagedMarkup: markup };
+    if (await readReady(page, 'verifyStaged', context, recovery) === 'stalled') {
+      // Give Slack one poll to enable Send itself; only reapply an unchanged draft once.
+      await pause(deadline);
+      await activate(page, deadline);
+      const result = await stageOnce(page, 'recover', context, recovery, 'staged',
+        'Could not confirm recovery of the Slack draft. Check the draft before retrying.');
+      staged.stagedDraft = result.draft ?? draft;
     }
+
+    if (uploads.length) {
+      // CDP is a separate RPC; scope it to the input just checked in the visible DM.
+      const marker = randomUUID();
+      await stageOnce(page, 'mark', context, { ...staged, marker, markerAttribute: UPLOAD_MARKER, uploadCount: uploads.length }, 'marked',
+        'Could not prepare the Slack attachment input. Check the draft before retrying.');
+      checkDeadline(deadline);
+      attached = true; // From here Slack may hold files that this cleanup cannot remove.
+      try {
+        await page.setFileInput(uploads.map(file => file.path), `input[${UPLOAD_MARKER}="${marker}"]`);
+      } catch (error) {
+        preserveLeaseError(error);
+        throw new CommandExecutionError('Could not confirm attachment upload to Slack. Check the draft before retrying.');
+      }
+    }
+
+    ready = { ...staged, names: uploads.map(file => file.name) };
+    await readReady(page, 'verifyReady', { ...context, deadline: Math.min(deadline, Date.now() + 30_000) }, ready);
+    checkDeadline(deadline);
+  } catch (error) {
+    throw await reportDraft(page, context, staged, attached, error);
   }
 
-  const ready = { ...staged, names: uploads.map(file => file.name) };
-  await readReady(page, 'verifyReady', { ...context, deadline: Math.min(deadline, Date.now() + 30_000) }, ready);
-  checkDeadline(deadline);
   let status;
   try {
     // Recheck and click atomically. Never issue a second Send RPC.
     status = await task(page, 'send', context, ready);
   } catch (error) {
     preserveLeaseError(error);
-    return 'unknown';
+    return 'unknown'; // The click may have happened, so the draft must stay untouched.
   }
   if (status === 'clicked') return 'clicked';
-  if (status === 'wait:hidden' && Date.now() < deadline) await activate(page, deadline);
-  if (Object.hasOwn(WAITING, status) || ['context', 'account', 'draft', 'expired'].includes(status)) failRead(status);
+  try {
+    if (status === 'wait:hidden' && Date.now() < deadline) await activate(page, deadline);
+    // A structured status proves the page task returned before it clicked.
+    if (Object.hasOwn(WAITING, status) || ['context', 'account', 'draft', 'expired'].includes(status)) failRead(status);
+  } catch (error) {
+    throw await reportDraft(page, context, staged, attached, error);
+  }
   return 'unknown';
 }

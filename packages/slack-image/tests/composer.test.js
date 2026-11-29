@@ -20,7 +20,7 @@ function syntheticPage() {
   const state = {
     location: new URL(url), draft: '', files: [], nativeFiles: [], disabled: true,
     editorCount: 1, avatar: avatarUrl, clicks: 0, insertions: 0,
-    visibility: 'visible', stagedAt: [], clicksOnSibling: 0,
+    visibility: 'visible', stagedAt: [], clicksOnSibling: 0, deletions: 0,
   };
   const visible = { getClientRects: () => [{}] };
   const attributes = new Map();
@@ -79,7 +79,16 @@ function syntheticPage() {
       selectAllChildren(node) { caret = node; replace = true; },
     }),
     execCommand(command, _, text) {
-      if (command !== 'insertText' || caret !== editor || document.activeElement !== editor) return false;
+      if (caret !== editor || document.activeElement !== editor) return false;
+      if (command === 'delete') {
+        // Like the real editor, delete only removes a selection that covers the whole draft.
+        if (!replace || state.deleteBlocked) return false;
+        state.deletions++;
+        state.draft = '';
+        state.disabled = true;
+        return true;
+      }
+      if (command !== 'insertText') return false;
       state.insertions++;
       state.stagedAt.push(Date.now());
       state.draft = `${replace ? '' : state.draft}${text}\n\n`; // Slack adds trailing newlines.
@@ -214,10 +223,80 @@ describe('Slack DM composer', () => {
     state.stall = 'persistent';
     const result = sendPrompt(page, options());
     await expect(result).rejects.toBeInstanceOf(TimeoutError);
-    await expect(result).rejects.toMatchObject({ hint: 'The Slack Send button is disabled. No message was sent.' });
+    await expect(result).rejects.toMatchObject({ hint: expect.stringMatching(/^The Slack Send button is disabled\. No message was sent\./) });
     expect(state.insertions).toBe(2);
     expect(actions(page, 'recover')).toHaveLength(1);
     expect(actions(page, 'send')).toHaveLength(0);
+  });
+
+  // Slack syncs the draft to every client; a stranded draft would make the next run on this DM refuse to start.
+  it('removes the draft it typed when Send never becomes ready', async () => {
+    const { page, state } = syntheticPage();
+    state.stall = 'persistent';
+    const result = sendPrompt(page, options());
+    await expect(result).rejects.toBeInstanceOf(TimeoutError);
+    await expect(result).rejects.toMatchObject({ hint: expect.stringContaining('No draft from this run remains in Slack.') });
+    expect(state.draft).toBe('');
+    expect(state.deletions).toBe(1);
+    expect(state.clicks).toBe(0);
+    expect(actions(page, 'send')).toHaveLength(0);
+  });
+
+  // Cleanup is exact: text that is no longer this run's own is left for the user and reported.
+  it('keeps a draft that no longer matches what it typed', async () => {
+    const { page, state, evaluate } = syntheticPage();
+    state.stall = 'persistent';
+    page.evaluateOnce.mockImplementation(async js => {
+      if (actionIs(js, 'discard')) state.draft = 'written by someone else\n\n';
+      return evaluate(js);
+    });
+    const result = sendPrompt(page, options());
+    await expect(result).rejects.toBeInstanceOf(TimeoutError);
+    await expect(result).rejects.toMatchObject({ hint: expect.stringContaining('could not safely remove') });
+    expect(state.draft).toBe('written by someone else\n\n');
+    expect(state.deletions).toBe(0);
+  });
+
+  // A delete the editor ignores must be reported, not claimed as a clean composer.
+  it('reports a draft the editor refused to delete', async () => {
+    const { page, state } = syntheticPage();
+    state.stall = 'persistent';
+    state.deleteBlocked = true;
+    const result = sendPrompt(page, options());
+    await expect(result).rejects.toBeInstanceOf(TimeoutError);
+    await expect(result).rejects.toMatchObject({ hint: expect.stringContaining('could not safely remove') });
+    expect(state.draft).toBe(`${options().prompt}\n\n`);
+  });
+
+  // Removing attachments needs Slack's own remove controls, so a draft with files is left and reported.
+  it('does not touch a draft that already has attachments', async () => {
+    const { page, state } = syntheticPage();
+    const args = { ...options(), uploads: [image] };
+    const attach = page.setFileInput.getMockImplementation();
+    page.setFileInput.mockImplementationOnce(async (...params) => {
+      await attach(...params);
+      state.files = [image.name];
+      state.disabled = true;
+    });
+    const result = sendPrompt(page, args);
+    await expect(result).rejects.toBeInstanceOf(TimeoutError);
+    await expect(result).rejects.toMatchObject({ hint: expect.stringContaining('this run did not remove them') });
+    expect(actions(page, 'discard')).toHaveLength(0);
+    expect(state.draft).toBe(`${args.prompt}\n\n`);
+    expect(state.deletions).toBe(0);
+  });
+
+  // A revoked lease means another session may own the tab: report it and touch nothing.
+  it('does not touch the composer after losing the lease while preparing', async () => {
+    const { page, state, evaluate } = syntheticPage();
+    const revoked = new SessionLeaseRevokedError('Lease revoked');
+    page.evaluate.mockImplementation(async js => {
+      if (actionIs(js, 'verifyStaged')) throw revoked;
+      return evaluate(js);
+    });
+    await expect(sendPrompt(page, options())).rejects.toBe(revoked);
+    expect(actions(page, 'discard')).toHaveLength(0);
+    expect(state.draft).toBe(`${options().prompt}\n\n`);
   });
 
   // Even a whitespace-only edit with the same normalized text must survive recovery focus.
@@ -286,6 +365,9 @@ describe('Slack DM composer', () => {
     await expect(sendPrompt(page, args)).resolves.toBe('unknown');
     expect(state.clicks).toBe(1);
     expect(page.evaluateOnce).toHaveBeenCalledTimes(2);
+    // The click may have posted the message, so the composer must not be touched afterwards.
+    expect(actions(page, 'discard')).toHaveLength(0);
+    expect(state.deletions).toBe(0);
   });
 
   // A revoked lease is not an uncertain click acknowledgement.
@@ -322,7 +404,9 @@ describe('Slack DM composer', () => {
     expect(state.insertions).toBe(action === 'recover' ? 2 : 1);
     expect(state.clicks).toBe(0);
     expect(actions(page, 'send')).toHaveLength(0);
-    expect(page.evaluateOnce).toHaveBeenCalledTimes(action === 'fill' ? 1 : 2);
+    // Staging and recovery end with one cleanup call; once files may be attached nothing is removed.
+    expect(page.evaluateOnce).toHaveBeenCalledTimes({ fill: 2, recover: 3, upload: 2 }[action]);
+    expect(state.draft).toBe(action === 'upload' ? `${args.prompt}\n\n` : '');
     expect(page.setFileInput).toHaveBeenCalledTimes(action === 'upload' ? 1 : 0);
   });
 });
