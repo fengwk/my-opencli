@@ -19,6 +19,8 @@ Open the Bot's DM once in the selected Slack workspace. Pass its exact sidebar n
 
 Both commands download all distinct Slack-hosted images in the target Bot's first image-bearing reply in the original Thread. They do not interpret the reply text or wait for subsequent batches. A request ID on the sent message distinguishes concurrent identical prompts. The plugin neither locks Bots nor assigns browser slots; Hub controls profile selection, concurrency and tab lifecycle.
 
-The Thread is checked every 8 seconds for up to 300 seconds. `--timeout` caps the overall run (default 420 seconds). If sending is uncertain, inspect the DM before retrying; if it was sent, recover with `wait` instead of resending.
+The Thread is checked every 8 seconds for up to 300 seconds. `--timeout` caps the overall run (default 420 seconds). If Slack shows a different Thread in the side panel, the plugin reloads the exact Thread URL once and keeps waiting. If sending is uncertain, inspect the DM before retrying; if it was sent, recover with `wait` instead of resending.
+
+Before clicking Send, the plugin checks the DM, account, draft, attachments and that exactly one Send button is enabled. If any check fails it sends nothing, and it never overwrites a draft it did not create.
 
 `--op` selects the output directory, defaulting to the current directory. Hub injects its per-execution resource directory; API callers omit `--op`. The logged-in Slack tab reads the original attachment from files.slack.com and transfers it to the worker in chunks. The worker validates each raster image (64 MiB maximum) and never overwrites existing files. Use `files[].path` for CLI output or the execution's resources in Hub.
