@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import { AuthRequiredError, CommandExecutionError, SessionBusyError, SessionLeaseRevokedError, SessionRecoveringError, TimeoutError } from '@jackwener/opencli/errors';
+import { activateOwnTab } from './browser-tab.js';
 
 const SLACK_ORIGIN = 'https://app.slack.com';
 const UPLOAD_MARKER = 'data-opencli-slack-upload';
@@ -9,7 +10,10 @@ const WAITING = {
   'wait:composer': 'Slack did not show the DM composer.',
   'wait:prompt': 'Slack did not retain the expected prompt.',
   'wait:files': 'Slack did not finish staging the expected attachments.',
-  'wait:send': 'The Slack Send button stayed disabled or ambiguous.',
+  'wait:hidden': 'The assigned Slack tab is hidden.',
+  'wait:send-missing': 'Slack did not show a visible Send button.',
+  'wait:send-disabled': 'The Slack Send button is disabled.',
+  'wait:send-ambiguous': 'Slack showed multiple enabled Send buttons.',
 };
 
 function normalize(text) {
@@ -17,10 +21,12 @@ function normalize(text) {
 }
 
 // Serialized into the page. The checks and any mutation run in one synchronous DOM task.
-function composerTask({ action, pathname, avatarPrefix, deadline, prompt, names, marker, markerAttribute, uploadCount }, normalize) {
+function composerTask({ action, url, avatarPrefix, deadline, prompt, names, draftToken, stagedDraft, stagedMarkup, marker, markerAttribute, uploadCount }, normalize) {
+  const draftMarker = 'data-opencli-slack-draft';
   function inspect() {
     if (Date.now() >= deadline) return 'expired';
-    if (location.origin !== 'https://app.slack.com' || location.pathname !== pathname) return 'context';
+    if (location.href !== url) return 'context';
+    if (document.visibilityState !== 'visible') return 'wait:hidden';
     const visible = node => node.getClientRects().length > 0 && getComputedStyle(node).visibility === 'visible';
     const avatars = [...document.querySelectorAll('[data-qa="user-button"] img')].filter(visible);
     if (!avatars.length) return 'wait:composer';
@@ -40,16 +46,17 @@ function composerTask({ action, pathname, avatarPrefix, deadline, prompt, names,
     const editor = editors[0];
     const container = editor.closest(containerSelector);
     const sends = [...container.querySelectorAll('button[data-qa="texty_send_button"]')].filter(visible);
-    const enabled = button => !button.matches(':disabled') && button.getAttribute('aria-disabled') !== 'true';
+    const enabledSends = sends.filter(button => !button.matches(':disabled') && button.getAttribute('aria-disabled') !== 'true');
     const files = [...container.querySelectorAll('[data-qa="multi-file-upload-gallery"] > *')]
       .map(file => file.firstElementChild?.getAttribute('aria-label') || null);
     const inputs = [...container.querySelectorAll('input[data-qa="file_upload"][type="file"]')];
-    const draft = normalize(editor.innerText);
+    const text = editor.innerText;
+    const draft = normalize(text);
 
     if (action === 'inspect' || action === 'fill') {
-      if (draft || files.length || inputs.some(input => input.files.length) || sends.some(enabled)) return 'draft';
+      if (draft || files.length || inputs.some(input => input.files.length) || enabledSends.length) return 'draft';
     } else {
-      if (draft && draft !== normalize(prompt)) return 'draft';
+      if (draft && (draft !== normalize(prompt) || (stagedDraft != null && text !== stagedDraft))) return 'draft';
       if (inputs.some(input => [...input.files].some(file => !names.includes(file.name)))) return 'draft';
       const remaining = [...names];
       for (const name of files) {
@@ -62,37 +69,63 @@ function composerTask({ action, pathname, avatarPrefix, deadline, prompt, names,
       if (!draft) return 'wait:prompt';
       if (remaining.length || files.includes(null)) return 'wait:files';
     }
-    return { editor, sends, enabled, inputs };
+    return { editor, inputs, enabledSends, sendCount: sends.length };
+  }
+
+  function stalled({ editor, enabledSends, sendCount }) {
+    // inspect has already checked the exact staged text and the absence of attachments.
+    return stagedDraft != null && editor.getAttribute(draftMarker) === draftToken &&
+      editor.innerHTML === stagedMarkup && sendCount === 1 && !enabledSends.length;
   }
 
   const state = inspect();
   if (typeof state === 'string') return state;
-  if (action === 'fill') {
-    state.editor.focus();
-    // A focus handler can change the draft or swap the editor synchronously.
+  if (action === 'verifyStaged') return stalled(state) ? 'stalled' : 'ready';
+  if (action === 'fill' || action === 'recover') {
+    const recovering = action === 'recover';
+    if (recovering && !stalled(state)) return { status: 'staged' };
+    const { editor } = state;
+    if (Date.now() >= deadline) return 'expired';
+    if (document.visibilityState !== 'visible') return 'wait:hidden';
+    editor.focus();
+    // Focus handlers can change the draft, enable Send, or swap the editor synchronously.
     const focused = inspect();
     if (typeof focused === 'string') return focused;
-    if (focused.editor !== state.editor || document.activeElement !== state.editor) return 'context';
+    if (focused.editor !== editor || document.activeElement !== editor) return 'context';
+    if (recovering && !stalled(focused)) return { status: 'staged' };
     const selection = document.getSelection();
     if (!selection) return 'context';
-    // Slack's empty editor normally contains a paragraph with a line break.
-    const first = state.editor.firstElementChild;
-    selection.collapse(first?.tagName === 'P' ? first : state.editor, 0);
+    if (recovering) {
+      selection.selectAllChildren(editor);
+    } else {
+      // Slack's empty editor normally contains a paragraph with a line break.
+      const first = editor.firstElementChild;
+      selection.collapse(first?.tagName === 'P' ? first : editor, 0);
+    }
     if (Date.now() >= deadline) return 'expired';
-    return document.execCommand('insertText', false, prompt) ? 'filled' : 'unconfirmed';
+    if (document.visibilityState !== 'visible') return 'wait:hidden';
+    if (document.activeElement !== editor) return 'context';
+    if (!recovering) editor.setAttribute(draftMarker, draftToken);
+    if (!document.execCommand('insertText', false, prompt)) return 'unconfirmed';
+    const text = editor.innerText;
+    return { status: 'staged', draft: normalize(text) === normalize(prompt) ? text : null, markup: editor.innerHTML };
   }
   if (action === 'mark') {
     const [input] = state.inputs;
     if (state.inputs.length !== 1 || input.files.length || input.matches(':disabled') || (uploadCount > 1 && !input.multiple)) return 'upload';
     if (Date.now() >= deadline) return 'expired';
+    if (document.visibilityState !== 'visible') return 'wait:hidden';
     input.setAttribute(markerAttribute, marker);
     return 'marked';
   }
   if (action === 'send' || action === 'verifyReady') {
-    const [button] = state.sends;
-    if (state.sends.length !== 1 || !state.enabled(button)) return 'wait:send';
+    const [button] = state.enabledSends;
+    if (!state.sendCount) return 'wait:send-missing';
+    if (!button) return 'wait:send-disabled';
+    if (state.enabledSends.length !== 1) return 'wait:send-ambiguous';
     if (action === 'verifyReady') return 'ready';
     if (Date.now() >= deadline) return 'expired';
+    if (document.visibilityState !== 'visible') return 'wait:hidden';
     button.click();
     return 'clicked';
   }
@@ -127,6 +160,16 @@ function task(page, action, context, props = {}) {
   return action === 'inspect' || action.startsWith('verify') ? page.evaluate(js) : page.evaluateOnce(js);
 }
 
+async function activate(page, deadline) {
+  checkDeadline(deadline);
+  try {
+    await activateOwnTab(page);
+  } catch (error) {
+    preserveLeaseError(error);
+    throw new CommandExecutionError('Could not activate the assigned Slack tab. Check the Chrome connection before retrying.');
+  }
+}
+
 async function pause(deadline) {
   const remaining = deadline - Date.now();
   if (remaining > 0) await setTimeout(Math.min(POLL_MS, remaining));
@@ -143,13 +186,15 @@ async function readReady(page, action, context, props) {
       preserveLeaseError(error);
       throw new CommandExecutionError('Could not inspect the Slack composer. Check the Chrome connection before retrying.');
     }
-    if (status === 'ready') return;
+    if (status === 'ready' || status === 'stalled') return status;
     if (!Object.hasOwn(WAITING, status)) failRead(status);
+    if (status === 'wait:hidden' && Date.now() < context.deadline) await activate(page, context.deadline);
     await pause(context.deadline);
   }
 }
 
 function failRead(status) {
+  if (Object.hasOwn(WAITING, status)) throw new CommandExecutionError(WAITING[status], 'No message was sent.');
   switch (status) {
     case 'context': case 'account': case 'draft': case 'upload': case 'expired':
       fail(status);
@@ -159,16 +204,17 @@ function failRead(status) {
 
 async function stageOnce(page, action, context, props, expected, error) {
   checkDeadline(context.deadline);
-  let status;
+  let result;
   try {
-    status = await task(page, action, context, props);
+    result = await task(page, action, context, props);
   } catch (cause) {
     preserveLeaseError(cause);
     throw new CommandExecutionError(error);
   }
-  if (status === expected) return;
-  if (status === 'unconfirmed') throw new CommandExecutionError(error);
-  failRead(status);
+  if ((result?.status ?? result) === expected) return result;
+  if (result === 'unconfirmed') throw new CommandExecutionError(error);
+  if (result === 'wait:hidden' && Date.now() < context.deadline) await activate(page, context.deadline);
+  failRead(result);
 }
 
 export async function inspectEmptyComposer(page, { url, identity, deadline }) {
@@ -181,14 +227,9 @@ export async function inspectEmptyComposer(page, { url, identity, deadline }) {
   const { teamId, userId } = identity ?? {};
   if (!teamId || !userId || target.origin !== SLACK_ORIGIN || target.username || target.password ||
       !target.pathname.startsWith(`/client/${teamId}/`)) fail('context');
-  const context = { pathname: target.pathname, avatarPrefix: `/${teamId}-${userId}-`, deadline };
-  checkDeadline(deadline);
-  try {
-    await page.goto(url, { waitUntil: 'none' });
-  } catch (error) {
-    preserveLeaseError(error);
-    throw new CommandExecutionError('Could not open the Slack DM in Chrome. Check the browser connection before retrying.');
-  }
+  const context = { url: target.href, avatarPrefix: `/${teamId}-${userId}-`, deadline };
+  // openBotDm already navigated and verified this Page. Do not reload a live draft.
+  await activate(page, deadline);
   await readReady(page, 'inspect', context);
   return context;
 }
@@ -197,14 +238,24 @@ export async function sendPrompt(page, { url, identity, prompt, uploads = [], de
   if (!normalize(prompt)) throw new CommandExecutionError('Provide a nonempty Slack prompt.');
   const verified = await inspectEmptyComposer(page, { url, identity, deadline: Math.min(deadline, Date.now() + 20_000) });
   const context = { ...verified, deadline };
-  await stageOnce(page, 'fill', context, { prompt }, 'filled',
+  const draftToken = randomUUID();
+  const { draft, markup } = await stageOnce(page, 'fill', context, { prompt, draftToken }, 'staged',
     'Could not confirm input in Slack. Check the draft before retrying.');
-  await readReady(page, 'verify', context, { prompt, names: [] });
+  const staged = { prompt, names: [], stagedDraft: draft };
+  const recovery = { ...staged, draftToken, stagedMarkup: markup };
+  if (await readReady(page, 'verifyStaged', context, recovery) === 'stalled') {
+    // Give Slack one poll to enable Send itself; only reapply an unchanged draft once.
+    await pause(deadline);
+    await activate(page, deadline);
+    const result = await stageOnce(page, 'recover', context, recovery, 'staged',
+      'Could not confirm recovery of the Slack draft. Check the draft before retrying.');
+    staged.stagedDraft = result.draft ?? draft;
+  }
 
   if (uploads.length) {
-    // CDP's selector must resolve only the marked input, even after tab navigation.
+    // CDP is a separate RPC; scope it to the input just checked in the visible DM.
     const marker = randomUUID();
-    await stageOnce(page, 'mark', context, { prompt, names: [], marker, markerAttribute: UPLOAD_MARKER, uploadCount: uploads.length }, 'marked',
+    await stageOnce(page, 'mark', context, { ...staged, marker, markerAttribute: UPLOAD_MARKER, uploadCount: uploads.length }, 'marked',
       'Could not prepare the Slack attachment input. Check the draft before retrying.');
     checkDeadline(deadline);
     try {
@@ -215,26 +266,19 @@ export async function sendPrompt(page, { url, identity, prompt, uploads = [], de
     }
   }
 
-  const names = uploads.map(file => file.name);
-  await readReady(page, 'verifyReady', { ...context, deadline: Math.min(deadline, Date.now() + 30_000) }, { prompt, names });
+  const ready = { ...staged, names: uploads.map(file => file.name) };
+  await readReady(page, 'verifyReady', { ...context, deadline: Math.min(deadline, Date.now() + 30_000) }, ready);
   checkDeadline(deadline);
-  const started = Date.now();
   let status;
-  while (true) {
-    checkDeadline(deadline, started, status);
-    try {
-      status = await task(page, 'send', context, { prompt, names });
-    } catch (error) {
-      preserveLeaseError(error);
-      return 'unknown';
-    }
-    if (status === 'clicked') return 'clicked';
-    if (Object.hasOwn(WAITING, status)) {
-      await pause(deadline);
-    } else if (['context', 'account', 'draft', 'expired'].includes(status)) {
-      fail(status);
-    } else {
-      return 'unknown';
-    }
+  try {
+    // Recheck and click atomically. Never issue a second Send RPC.
+    status = await task(page, 'send', context, ready);
+  } catch (error) {
+    preserveLeaseError(error);
+    return 'unknown';
   }
+  if (status === 'clicked') return 'clicked';
+  if (status === 'wait:hidden' && Date.now() < deadline) await activate(page, deadline);
+  if (Object.hasOwn(WAITING, status) || ['context', 'account', 'draft', 'expired'].includes(status)) failRead(status);
+  return 'unknown';
 }

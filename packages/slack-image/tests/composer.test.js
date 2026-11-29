@@ -1,6 +1,6 @@
 import { runInNewContext } from 'node:vm';
-import { CommandExecutionError } from '@jackwener/opencli/errors';
-import { describe, expect, it, vi } from 'vitest';
+import { CommandExecutionError, SessionLeaseRevokedError, TimeoutError } from '@jackwener/opencli/errors';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { inspectEmptyComposer, sendPrompt } from '../src/composer.js';
 
 const url = 'https://app.slack.com/client/T123/D123';
@@ -8,11 +8,19 @@ const identity = { teamId: 'T123', userId: 'U123', workspaceHost: 'test.slack.co
 const avatarUrl = 'https://ca.slack-edge.com/T123-U123-avatar';
 const image = { path: '/local/example.png', name: 'example.png' };
 const options = () => ({ url, identity, deadline: Date.now() + 5_000, prompt: 'A "blue"\nbox' });
+const actionIs = (js, action) => js.includes(`"action":"${action}"`);
+const actions = (page, action) => page.evaluateOnce.mock.calls.filter(([js]) => actionIs(js, action));
+
+// Advance the same virtual clock in both the host and the serialized DOM checks.
+vi.mock('node:timers/promises', () => ({ setTimeout: async ms => vi.setSystemTime(Date.now() + ms) }));
+beforeEach(() => vi.useFakeTimers({ toFake: ['Date'] }));
+afterEach(() => vi.useRealTimers());
 
 function syntheticPage() {
   const state = {
     location: new URL(url), draft: '', files: [], nativeFiles: [], disabled: true,
     editorCount: 1, avatar: avatarUrl, clicks: 0, insertions: 0,
+    visibility: 'visible', stagedAt: [], clicksOnSibling: 0,
   };
   const visible = { getClientRects: () => [{}] };
   const attributes = new Map();
@@ -22,17 +30,23 @@ function syntheticPage() {
     matches: () => false,
   };
   const button = {
-    ...visible,
+    getClientRects: () => state.buttonHidden ? [] : [{}],
     matches: selector => selector === ':disabled' && state.disabled,
     getAttribute: () => null,
     click() { state.clicks++; },
+  };
+  const sibling = {
+    ...visible,
+    matches: () => false,
+    getAttribute: name => name === 'aria-disabled' && state.sibling === 'disabled' ? 'true' : null,
+    click() { state.clicksOnSibling++; },
   };
   const avatar = { ...visible, getAttribute: () => state.avatar };
   const containerSelector = '.workspace__primary_view_footer [data-qa="message_input_container"]';
   const container = {
     querySelectorAll(selector) {
       switch (selector) {
-        case 'button[data-qa="texty_send_button"]': return [button];
+        case 'button[data-qa="texty_send_button"]': return state.sibling ? [sibling, button] : [button];
         case 'input[data-qa="file_upload"][type="file"]': return [input];
         case '[data-qa="multi-file-upload-gallery"] > *':
           return state.files.map(name => ({ firstElementChild: { getAttribute: () => name } }));
@@ -43,12 +57,16 @@ function syntheticPage() {
   const editor = {
     ...visible,
     get innerText() { return state.draft; },
-    childNodes: [],
+    get innerHTML() { return state.markup ?? state.draft; },
+    setAttribute: (name, value) => attributes.set(name, value),
+    getAttribute: name => attributes.get(name) ?? null,
     closest: selector => selector === containerSelector ? container : null,
     focus() { document.activeElement = editor; state.onFocus?.(); },
   };
   let caret;
+  let replace;
   const document = {
+    get visibilityState() { return state.visibility; },
     querySelectorAll(selector) {
       if (selector === '[data-qa="user-button"] img') return [avatar];
       if (selector === `${containerSelector} [data-qa="texty_input"][contenteditable="true"]`) {
@@ -56,12 +74,16 @@ function syntheticPage() {
       }
       throw new Error(`Unknown document selector: ${selector}`);
     },
-    getSelection: () => ({ collapse(node) { caret = node; } }),
+    getSelection: () => ({
+      collapse(node) { caret = node; replace = false; },
+      selectAllChildren(node) { caret = node; replace = true; },
+    }),
     execCommand(command, _, text) {
       if (command !== 'insertText' || caret !== editor || document.activeElement !== editor) return false;
       state.insertions++;
-      state.draft += `${text}\n\n`; // Slack adds trailing newlines.
-      state.disabled = false;
+      state.stagedAt.push(Date.now());
+      state.draft = `${replace ? '' : state.draft}${text}\n\n`; // Slack adds trailing newlines.
+      state.disabled = state.stall === 'persistent' || (state.stall === 'once' && state.insertions === 1);
       return true;
     },
   };
@@ -71,6 +93,8 @@ function syntheticPage() {
   });
   const page = {
     goto: vi.fn(async () => {}),
+    getActivePage: vi.fn(() => 'assigned-slack-tab'),
+    selectTab: vi.fn(async () => { state.visibility = 'visible'; }),
     evaluate: vi.fn(async js => evaluate(js)),
     evaluateOnce: vi.fn(async js => evaluate(js)),
     setFileInput: vi.fn(async (paths, selector) => {
@@ -90,7 +114,7 @@ describe('Slack DM composer', () => {
       const { page, state } = syntheticPage();
       Object.assign(state, changes);
       await expect(inspectEmptyComposer(page, options())).rejects.toThrow(/draft/);
-      expect(page.goto).toHaveBeenCalledExactlyOnceWith(url, { waitUntil: 'none' });
+      expect(page.goto).not.toHaveBeenCalled();
       expect(page.evaluateOnce).not.toHaveBeenCalled();
       expect(page.setFileInput).not.toHaveBeenCalled();
     },
@@ -111,9 +135,9 @@ describe('Slack DM composer', () => {
     const { page, state, evaluate } = syntheticPage();
     const args = { ...options(), uploads: [image] };
     state.editorCount = 0;
-    page.evaluate.mockImplementationOnce(async js => {
+    page.evaluate.mockImplementation(async js => {
       const result = evaluate(js);
-      state.editorCount = 1;
+      if (actionIs(js, 'inspect')) state.editorCount = 1;
       return result;
     });
     const attach = page.setFileInput.getMockImplementation();
@@ -128,49 +152,126 @@ describe('Slack DM composer', () => {
         return result;
       }).mockImplementationOnce(async js => {
         const result = evaluate(js);
-        expect(result).toBe('wait:send');
+        expect(result).toBe('wait:send-disabled');
         state.disabled = false;
         return result;
       });
     });
-    let firstSend = true;
-    page.evaluateOnce.mockImplementation(async js => {
-      if (!js.includes('"action":"send"') || !firstSend) return evaluate(js);
-      firstSend = false;
-      expect(state.uploadedPaths).toEqual([image.path]);
-      expect(state.draft).toBe(`${args.prompt}\n\n`);
-      state.disabled = true;
-      const result = evaluate(js);
-      expect(result).toBe('wait:send');
-      state.disabled = false;
-      return result;
-    });
     await expect(sendPrompt(page, args)).resolves.toBe('clicked');
+    expect(state.draft).toBe(`${args.prompt}\n\n`);
+    expect(state.uploadedPaths).toEqual([image.path]);
     expect(state.insertions).toBe(1);
     expect(state.clicks).toBe(1);
+    expect(actions(page, 'send')).toHaveLength(1);
     expect(page.setFileInput).toHaveBeenCalledTimes(1);
+  });
+
+  // A background tab is activated before filling, never by navigating or changing targets.
+  it('activates only the assigned tab and ignores a disabled Send sibling', async () => {
+    const { page, state } = syntheticPage();
+    state.visibility = 'hidden';
+    state.sibling = 'disabled';
+    await expect(sendPrompt(page, options())).resolves.toBe('clicked');
+    expect(page.selectTab).toHaveBeenCalledExactlyOnceWith('assigned-slack-tab');
+    expect(page.goto).not.toHaveBeenCalled();
+    expect(state.clicks).toBe(1);
+    expect(state.clicksOnSibling).toBe(0);
+  });
+
+  // Focus can hide the document after the initial check, but before any text is inserted.
+  it('does not insert when the tab hides during focus', async () => {
+    const { page, state } = syntheticPage();
+    state.onFocus = () => { state.visibility = 'hidden'; };
+    await expect(sendPrompt(page, options())).rejects.toThrow(/assigned Slack tab is hidden/);
+    expect(page.selectTab).toHaveBeenCalledExactlyOnceWith('assigned-slack-tab');
+    expect(state.insertions).toBe(0);
+    expect(actions(page, 'send')).toHaveLength(0);
+  });
+
+  // The first insertion leaves Send disabled until the exact selected text is replaced.
+  it('reapplies the stalled draft once after a grace period and before uploading', async () => {
+    const { page, state } = syntheticPage();
+    const args = { ...options(), uploads: [image] };
+    state.stall = 'once';
+    const attach = page.setFileInput.getMockImplementation();
+    page.setFileInput.mockImplementationOnce(async (...params) => {
+      expect(state.insertions).toBe(2);
+      expect(state.draft).toBe(`${args.prompt}\n\n`);
+      expect(state.clicks).toBe(0);
+      await attach(...params);
+      state.files = [image.name];
+    });
+    await expect(sendPrompt(page, args)).resolves.toBe('clicked');
+    expect(state.stagedAt[1]).toBeGreaterThan(state.stagedAt[0]);
+    expect(actions(page, 'recover')).toHaveLength(1);
+    expect(actions(page, 'send')).toHaveLength(1);
+    expect(state.clicks).toBe(1);
+  });
+
+  // Keep Send disabled even after reapplying; the deadline must end preparation without Send.
+  it('times out without sending when one recovery does not enable Send', async () => {
+    const { page, state } = syntheticPage();
+    state.stall = 'persistent';
+    const result = sendPrompt(page, options());
+    await expect(result).rejects.toBeInstanceOf(TimeoutError);
+    await expect(result).rejects.toMatchObject({ hint: 'The Slack Send button is disabled. No message was sent.' });
+    expect(state.insertions).toBe(2);
+    expect(actions(page, 'recover')).toHaveLength(1);
+    expect(actions(page, 'send')).toHaveLength(0);
+  });
+
+  // Even a whitespace-only edit with the same normalized text must survive recovery focus.
+  it('never rewrites text edited during recovery focus', async () => {
+    const { page, state } = syntheticPage();
+    const args = { ...options(), uploads: [image] };
+    const edited = args.prompt.replace('\n', ' ') + '\n\n';
+    state.stall = 'once';
+    state.onFocus = () => { if (state.insertions) state.draft = edited; };
+    await expect(sendPrompt(page, args)).rejects.toThrow(/changed draft/);
+    expect(state.draft).toBe(edited);
+    expect(state.insertions).toBe(1);
+    expect(actions(page, 'recover')).toHaveLength(1);
+    expect(page.setFileInput).not.toHaveBeenCalled();
+    expect(actions(page, 'send')).toHaveLength(0);
+  });
+
+  // Rich-text edits can leave innerText unchanged; recovery must preserve the markup too.
+  it('skips reapplying text whose formatting changed during recovery', async () => {
+    const { page, state } = syntheticPage();
+    state.stall = 'once';
+    state.onFocus = () => { if (state.insertions) state.markup = `<strong>${state.draft}</strong>`; };
+    await expect(sendPrompt(page, options())).rejects.toBeInstanceOf(TimeoutError);
+    expect(state.insertions).toBe(1);
+    expect(actions(page, 'recover')).toHaveLength(1);
+    expect(actions(page, 'send')).toHaveLength(0);
   });
 
   // Change state only during the final Send RPC, after the read-only checks.
   it.each([
     ['origin', { location: new URL(url.replace('app.slack.com', 'other.slack.com')) }, /verify/],
     ['path', { location: new URL(`${url}0`) }, /verify/],
+    ['thread query', { location: new URL(`${url}?thread_ts=123`) }, /verify/],
     ['avatar host', { avatar: avatarUrl.replace('ca.slack-edge.com', 'other.slack-edge.com') }, /does not match/],
     ['avatar path', { avatar: avatarUrl.replace('U123', 'U1234') }, /does not match/],
     ['ambiguous composer', { editorCount: 2 }, /verify/],
     ['changed prompt', { draft: 'do not send' }, /draft/],
     ['unexpected attachment', { files: ['other.png'] }, /draft/],
     ['expired deadline', { now: Infinity }, /deadline/],
+    ['invisible Send', { buttonHidden: true }, /did not show a visible Send/],
+    ['disabled Send', { disabled: true }, /Send button is disabled/],
+    ['ambiguous Send', { sibling: 'enabled' }, /multiple enabled Send/],
+    ['hidden tab', { visibility: 'hidden' }, /assigned Slack tab is hidden/],
   ])('refuses %s at the click itself', async (_, changes, error) => {
     const { page, state, evaluate } = syntheticPage();
     const args = options();
     page.evaluateOnce.mockImplementation(async js => {
-      if (js.includes('"action":"send"')) Object.assign(state, { disabled: false }, changes);
+      if (actionIs(js, 'send')) Object.assign(state, changes);
       return evaluate(js);
     });
     await expect(sendPrompt(page, args)).rejects.toThrow(error);
-    expect(state.clicks).toBe(0);
-    expect(page.evaluateOnce).toHaveBeenCalledTimes(2); // Fill and one guarded send.
+    expect(state.clicks + state.clicksOnSibling).toBe(0);
+    expect(actions(page, 'send')).toHaveLength(1);
+    if (changes.visibility) expect(page.selectTab).toHaveBeenCalledExactlyOnceWith('assigned-slack-tab');
   });
 
   // A lost reply after the actual click does not permit another click.
@@ -179,7 +280,7 @@ describe('Slack DM composer', () => {
     const args = options();
     page.evaluateOnce.mockImplementation(async js => {
       const result = evaluate(js);
-      if (js.includes('"action":"send"')) throw new Error('lost reply after navigation');
+      if (actionIs(js, 'send')) throw new Error('lost reply after navigation');
       return result;
     });
     await expect(sendPrompt(page, args)).resolves.toBe('unknown');
@@ -187,14 +288,29 @@ describe('Slack DM composer', () => {
     expect(page.evaluateOnce).toHaveBeenCalledTimes(2);
   });
 
+  // A revoked lease is not an uncertain click acknowledgement.
+  it('preserves lease revocation during Send', async () => {
+    const { page, state, evaluate } = syntheticPage();
+    const revoked = new SessionLeaseRevokedError('Lease revoked');
+    page.evaluateOnce.mockImplementation(async js => {
+      if (actionIs(js, 'send')) throw revoked;
+      return evaluate(js);
+    });
+    await expect(sendPrompt(page, options())).rejects.toBe(revoked);
+    expect(actions(page, 'send')).toHaveLength(1);
+    expect(state.clicks).toBe(0);
+  });
+
   // An ambiguous staging reply must not be retried or advance to the send hook.
-  it.each(['fill', 'upload'])('does not retry an unacknowledged %s', async action => {
+  it.each(['fill', 'recover', 'upload'])('does not retry an unacknowledged %s', async action => {
     const { page, state, evaluate } = syntheticPage();
     const args = { ...options(), uploads: [image] };
-    if (action === 'fill') {
-      page.evaluateOnce.mockImplementationOnce(async js => {
-        evaluate(js);
-        throw new Error('lost reply after insertion');
+    if (action !== 'upload') {
+      if (action === 'recover') state.stall = 'once';
+      page.evaluateOnce.mockImplementation(async js => {
+        const result = evaluate(js);
+        if (actionIs(js, action)) throw new Error('lost reply after insertion');
+        return result;
       });
     } else {
       page.setFileInput.mockImplementation(async () => {
@@ -203,9 +319,10 @@ describe('Slack DM composer', () => {
       });
     }
     await expect(sendPrompt(page, args)).rejects.toBeInstanceOf(CommandExecutionError);
-    expect(state.insertions).toBe(1);
+    expect(state.insertions).toBe(action === 'recover' ? 2 : 1);
     expect(state.clicks).toBe(0);
+    expect(actions(page, 'send')).toHaveLength(0);
     expect(page.evaluateOnce).toHaveBeenCalledTimes(action === 'fill' ? 1 : 2);
-    expect(page.setFileInput).toHaveBeenCalledTimes(action === 'fill' ? 0 : 1);
+    expect(page.setFileInput).toHaveBeenCalledTimes(action === 'upload' ? 1 : 0);
   });
 });
