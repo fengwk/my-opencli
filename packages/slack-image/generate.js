@@ -12,7 +12,7 @@ export const generateCommand = cli({
   strategy: Strategy.UI,
   browser: true,
   navigateBefore: false,
-  siteSession: 'persistent',
+  siteSession: 'ephemeral',
   defaultWindowMode: 'foreground',
   defaultFormat: 'json',
   args: [

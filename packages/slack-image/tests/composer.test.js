@@ -129,7 +129,7 @@ function syntheticPage() {
 }
 
 describe('Slack DM composer', () => {
-  // The tab is exclusive, so anything already in the composer is an earlier run's leftover: clear it, never refuse.
+  // An automation DM may restore an old draft when OpenCLI reuses a tab.
   it('clears an earlier draft and attachment, types natively, and sends once', async () => {
     const { page, state } = syntheticPage();
     state.text = 'earlier prompt';
@@ -259,27 +259,37 @@ describe('Slack DM composer', () => {
     expect(state.clicks).toBe(1);
   });
 
-  // If Slack overwrites the typed text, reload once and prepare again rather than sending something else.
-  it('reloads once and prepares again when Slack overwrites the typed prompt', async () => {
+  // Another client can sync a different draft while preparing; never reload and clear it.
+  it('leaves a synced draft intact if it replaces the typed prompt', async () => {
     const { page, state } = syntheticPage();
-    state.onType = current => {
-      if (current.clobbered) return;
-      current.clobbered = true;
-      current.text = 'someone else';
-    };
+    state.onType = current => { current.text = 'someone else'; };
+    await expect(sendPrompt(page, options())).rejects.toThrow(/no longer held exactly/);
+    expect(state.reloads).toBe(0);
+    expect(state.typed).toHaveLength(1);
+    expect(state.text).toBe('someone else');
+    expect(state.clicks).toBe(0);
+  });
+
+  it('retries once if typing left the composer empty', async () => {
+    const { page, state } = syntheticPage();
+    state.onType = current => { if (!current.reloads) current.text = ''; };
     await expect(sendPrompt(page, options())).resolves.toBe('clicked');
     expect(state.reloads).toBe(1);
     expect(state.typed).toHaveLength(2);
-    expect(state.text).toBe(options().prompt);
     expect(state.clicks).toBe(1);
   });
 
-  it('gives up after one reload when the prompt keeps being overwritten', async () => {
-    const { page, state } = syntheticPage();
-    state.onType = current => { current.text = 'someone else'; };
-    await expect(sendPrompt(page, options())).rejects.toThrow(/did not keep the typed prompt/);
-    expect(state.reloads).toBe(1);
-    expect(state.typed).toHaveLength(2);
+  // Also detect sync that arrives after the first text check but before attaching files.
+  it('does not upload into a changed composer', async () => {
+    const { page, state, evaluate } = syntheticPage();
+    page.evaluateOnce.mockImplementation(async js => {
+      if (actionIs(js, 'mark')) state.text = 'another draft';
+      return evaluate(js);
+    });
+    await expect(sendPrompt(page, { ...options(), uploads: [image] })).rejects.toThrow(/no longer held exactly/);
+    expect(state.text).toBe('another draft');
+    expect(page.setFileInput).not.toHaveBeenCalled();
+    expect(state.reloads).toBe(0);
     expect(state.clicks).toBe(0);
   });
 
@@ -307,13 +317,14 @@ describe('Slack DM composer', () => {
     expect(state.typed).toEqual([]);
   });
 
-  // A background tab is activated before anything is typed, never by navigating or changing targets.
-  it('activates only the assigned tab when it is hidden', async () => {
+  // Tab-scoped input must work without taking the foreground from a concurrent job.
+  it('types and sends only in the assigned tab even when a sibling is in the foreground', async () => {
     const { page, state } = syntheticPage();
     state.visibility = 'hidden';
     state.sibling = 'disabled';
     await expect(sendPrompt(page, options())).resolves.toBe('clicked');
-    expect(page.selectTab).toHaveBeenCalledExactlyOnceWith('assigned-slack-tab');
+    expect(page.selectTab).not.toHaveBeenCalled();
+    expect(state.typed).toEqual([options().prompt]);
     expect(page.goto).not.toHaveBeenCalled();
     expect(state.clicks).toBe(1);
     expect(state.clicksOnSibling).toBe(0);
@@ -341,7 +352,6 @@ describe('Slack DM composer', () => {
     ['invisible Send', { buttonHidden: true }, /did not show a visible Send/],
     ['disabled Send', { sendBlocked: true }, /Send button is disabled/],
     ['ambiguous Send', { sibling: 'enabled' }, /multiple enabled Send/],
-    ['hidden tab', { visibility: 'hidden' }, /assigned Slack tab is hidden/],
   ])('refuses %s at the click itself', async (_, changes, error) => {
     const { page, state, evaluate } = syntheticPage();
     page.evaluateOnce.mockImplementation(async js => {
@@ -352,7 +362,6 @@ describe('Slack DM composer', () => {
     expect(state.clicks + state.clicksOnSibling).toBe(0);
     expect(actions(page, 'send')).toHaveLength(1);
     expect(state.reloads).toBe(0);
-    if (changes.visibility) expect(page.selectTab).toHaveBeenCalledExactlyOnceWith('assigned-slack-tab');
   });
 
   // A lost reply after the actual click does not permit another click or any retry.

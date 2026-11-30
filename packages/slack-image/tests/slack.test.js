@@ -1,12 +1,14 @@
 import { load } from 'cheerio';
 import { runInNewContext } from 'node:vm';
+import { Page } from '@jackwener/opencli/browser/page';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { confirmBrowserSend, downloadReplyFile, openBotDm, openLinkedDm, parseMessageLink, waitForReply } from '../src/slack.js';
 
 import { readBrowserImage } from '../src/browser-file.js';
+vi.mock('@jackwener/opencli/browser/page', () => ({ Page: vi.fn(function Page() {}) }));
 vi.mock('../src/browser-file.js', () => ({ readBrowserImage: vi.fn(async () => ({ name: 'image.png', bytes: Buffer.from('test') })) }));
 vi.mock('node:timers/promises', () => ({ setTimeout: ms => new Promise(resolve => setTimeout(resolve, ms)) }));
-afterEach(() => vi.useRealTimers());
+afterEach(() => { vi.useRealTimers(); Page.mockReset(); });
 
 const target = { teamId: 'TTEST', channelId: 'DTEST', userId: 'UME', botName: 'dot' };
 const root = '1700000000.000001';
@@ -22,6 +24,7 @@ function browser(html, href = canonical) {
   let $ = load(html);
   const setHtml = html => { $ = load(html); };
   const click = vi.fn();
+  const scroll = vi.fn();
   const location = new URL(href);
   const performance = { timeOrigin: 1 };
   const reload = vi.fn();
@@ -33,6 +36,8 @@ function browser(html, href = canonical) {
     classList: { contains: name => $(node).hasClass(name) },
     getAttribute: name => $(node).attr(name) ?? null,
     getClientRects: () => [{}],
+    getBoundingClientRect: () => ({ left: 20, top: 40, width: 60, height: 80 }),
+    scrollIntoView: () => scroll($(node).attr('data-file-id')),
     click: () => click($(node).attr('data-qa')),
     querySelector: selector => wrap($(node).find(selector).get(0)),
     querySelectorAll: selector => $(node).find(selector).get().map(wrap),
@@ -54,14 +59,16 @@ function browser(html, href = canonical) {
     reload: () => location.reload(),
   };
   const evaluate = async js => runInNewContext(js, { document, location: pageLocation, performance, setTimeout, Date, URL, getComputedStyle: () => ({ visibility: 'visible' }) });
-  const page = { evaluate: vi.fn(evaluate), evaluateOnce: vi.fn(evaluate), goto: vi.fn(async url => { location.href = url; }), hover: vi.fn() };
-  return { page, location, setHtml, click, reload };
+  const page = { evaluate: vi.fn(evaluate), evaluateOnce: vi.fn(evaluate), goto: vi.fn(async url => { location.href = url; }),
+    cdp: vi.fn(), closeWindow: vi.fn(async () => {}) };
+  return { page, location, setHtml, click, reload, scroll };
 }
 
 const header = `<div data-qa="user-button"><img src="https://ca.slack-edge.com/TTEST-UME-avatar"></div>
 <div data-qa="view_header"><span data-qa="channel_name">dot</span><button data-qa="app_about"></button></div>`;
 const sender = (id, name, app = false) => `<b data-qa="message_sender_name" data-message-sender="${id}">${name}</b>${app ? '<span data-qa="message_sender_app_badge">App</span>' : ''}`;
-const image = (id, host = 'files.slack.com') => `<a data-qa="message_file_image_thumbnail" data-file-id="${id}"></a><a data-qa="download_action" href="https://${host}/files-pri/TTEST-${id}/download/image.png"></a>`;
+const thumbnail = id => `<a data-qa="message_file_image_thumbnail" data-file-id="${id}"></a>`;
+const image = (id, host = 'files.slack.com') => `${thumbnail(id)}<a data-qa="download_action" href="https://${host}/files-pri/TTEST-${id}/download/image.png"></a>`;
 const row = (suffix, inner) => `<div data-qa="virtual-list-item" id="${prefix}${suffix}">${inner}</div>`;
 const thread = (images = image('F1') + image('F2'), owner = 'UME') => `<div data-qa="threads_flexpane">
 ${row(root, sender(owner, 'me'))}
@@ -132,6 +139,16 @@ describe('browser-only Slack thread', () => {
     expect(reload).toHaveBeenCalledExactlyOnceWith(canonical);
   });
 
+  // Direct Thread URLs also establish the DM first, so Slack can populate the message list.
+  it('navigates via the DM when recovering a direct Thread URL', async () => {
+    const { page, location, setHtml } = browser(header);
+    page.goto.mockImplementation(async url => { location.href = url; if (url === canonical) setHtml(header + thread()); });
+    const reference = parseMessageLink(canonical);
+    await expect(openLinkedDm(page, reference, deadline())).resolves.toMatchObject(target);
+    await expect(waitForReply(page, target, root, deadline())).resolves.toMatchObject({ ids: ['F1', 'F2'] });
+    expect(page.goto.mock.calls).toEqual([[dm], [canonical]]);
+  });
+
   // A proven root with no reply stays on the normal 8s cadence, with the 300s cap.
   it('waits without reloading a fresh Thread whose Bot has not replied', async () => {
     vi.useFakeTimers();
@@ -147,6 +164,21 @@ describe('browser-only Slack thread', () => {
     await result;
     expect(times).toEqual(Array.from({ length: 38 }, (_, i) => i * 8000));
     expect(page.goto).not.toHaveBeenCalled();
+    expect(page.evaluateOnce).not.toHaveBeenCalled();
+  });
+
+  // A second job can take the foreground while Slack is still mounting the message list.
+  it('activates only its own stalled background Thread when its contents have not rendered', async () => {
+    vi.useFakeTimers();
+    const { page, setHtml } = browser(header + emptyPanel);
+    const evaluate = page.evaluate.getMockImplementation();
+    page.evaluate.mockImplementation(async js => js === 'document.visibilityState' ? 'hidden' : evaluate(js));
+    page.getActivePage = () => 'leased-thread';
+    page.selectTab = vi.fn(async () => setHtml(header + thread()));
+    const result = waitForReply(page, target, root, Date.now() + 20_000);
+    await vi.runAllTimersAsync();
+    await expect(result).resolves.toMatchObject({ replyTs, ids: ['F1', 'F2'] });
+    expect(page.selectTab).toHaveBeenCalledExactlyOnceWith('leased-thread');
     expect(page.evaluateOnce).not.toHaveBeenCalled();
   });
 
@@ -202,9 +234,8 @@ describe('browser-only Slack thread', () => {
   // The request marker must match a message in the main pane authored by the logged-in user.
   it('correlates the same prompt to the root that has this request ID without opening a probe tab', async () => {
     const { page } = browser(history(otherMessage + ownMessage), dm);
-    page.newTab = vi.fn();
     await expect(confirmBrowserSend(page, target, 'my-id', deadline())).resolves.toEqual({ messageTs: root, link });
-    expect(page.newTab).not.toHaveBeenCalled();
+    expect(Page).not.toHaveBeenCalled();
   });
 
   // Reproduce the observed stale DM: the original page never sees the row, a newly opened DM does.
@@ -214,17 +245,10 @@ describe('browser-only Slack thread', () => {
   ])('%s using just one separate read-only tab', async (_description, probeRows, confirmed) => {
     vi.useFakeTimers();
     const stale = history(ownMessage.replace('my-id', 'old-id'));
-    const { page, setHtml, click, reload } = browser(stale, dm);
-    let active = 'send-tab';
-    page.getActivePage = () => active;
-    page.newTab = vi.fn(async () => 'probe-tab');
-    page.selectTab = vi.fn(async id => { active = id; if (id === 'send-tab') setHtml(stale); });
-    page.closeTab = vi.fn(async () => {});
-    page.goto.mockImplementation(async url => {
-      expect(active).toBe('probe-tab');
-      expect(url).toBe(dm);
-      setHtml(history(probeRows));
-    });
+    const { page, click, reload } = browser(stale, dm);
+    page.contextId = 'selected-profile';
+    const { page: probe, reload: reloadProbe } = browser(history(probeRows), dm);
+    Page.mockImplementationOnce(function () { return probe; });
     const started = Date.now();
     const result = confirmBrowserSend(page, target, 'my-id', started + 60_000);
     const verify = confirmed ? expect(result).resolves.toEqual({ messageTs: root, link }) :
@@ -232,13 +256,32 @@ describe('browser-only Slack thread', () => {
     await vi.runAllTimersAsync();
     await verify;
     expect(Date.now() - started).toBe(confirmed ? 8_000 : 24_000);
-    expect(page.goto).toHaveBeenCalledOnce();
-    expect(page.newTab).toHaveBeenCalledOnce();
-    expect(page.selectTab.mock.calls).toEqual([['probe-tab'], ['send-tab']]);
-    expect(page.closeTab).toHaveBeenCalledExactlyOnceWith('probe-tab');
+    expect(Page).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^site:slack-image:[0-9a-f-]{36}$/),
+      undefined, 'selected-profile', 'background', 'adapter', 'ephemeral', undefined);
+    expect(probe.goto).toHaveBeenCalledExactlyOnceWith(dm);
+    expect(probe.closeWindow).toHaveBeenCalledOnce();
+    expect(reloadProbe).toHaveBeenCalledTimes(confirmed ? 0 : 1);
+    expect(page.goto).not.toHaveBeenCalled();
+    expect(page.closeWindow).not.toHaveBeenCalled();
     expect(page.evaluateOnce).not.toHaveBeenCalled();
     expect(click).not.toHaveBeenCalled();
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  // An idle lease already at the DM URL can have a stale document, just like the sending tab.
+  it('refreshes only the leased probe when its warm DM did not show the new message', async () => {
+    vi.useFakeTimers();
+    const { page, reload } = browser(history(''), dm);
+    const probe = browser(history(''), dm);
+    probe.reload.mockImplementationOnce(() => probe.setHtml(history(ownMessage)));
+    Page.mockImplementationOnce(function () { return probe.page; });
+    const result = expect(confirmBrowserSend(page, target, 'my-id', Date.now() + 60_000)).resolves.toEqual({ messageTs: root, link });
+    await vi.runAllTimersAsync();
+    await result;
+    expect(probe.reload).toHaveBeenCalledExactlyOnceWith(dm);
+    expect(probe.page.closeWindow).toHaveBeenCalledOnce();
+    expect(reload).not.toHaveBeenCalled();
+    expect(page.evaluateOnce).not.toHaveBeenCalled();
   });
 
   // A known account mismatch or an ambiguous request is not a stale history condition.
@@ -247,29 +290,53 @@ describe('browser-only Slack thread', () => {
     ['duplicate request', history(ownMessage + ownMessage.replace(root, otherRoot)), /More than one Slack message/],
   ])('rejects a %s before trying the read-only tab', async (_description, html, error) => {
     const { page } = browser(html, dm);
-    page.newTab = vi.fn();
     await expect(confirmBrowserSend(page, target, 'my-id', Date.now() + 60_000)).rejects.toThrow(error);
-    expect(page.newTab).not.toHaveBeenCalled();
+    expect(Page).not.toHaveBeenCalled();
   });
 
-  it('resolves the Bot name and activates only the assigned tab when it is hidden', async () => {
+  it('resolves the Bot name and activates only its own tab after navigation', async () => {
     const { page, location } = browser(header, dm);
     page.goto.mockImplementationOnce(async () => { location.href = dm; });
-    const evaluate = page.evaluate;
-    page.evaluate = async js => js === 'document.visibilityState' ? 'hidden' : evaluate(js);
-    page.getActivePage = () => 'assigned-tab';
+    const evaluate = page.evaluate.getMockImplementation();
+    page.evaluate.mockImplementation(async js => js === 'document.visibilityState' ? 'hidden' : evaluate(js));
+    page.getActivePage = () => 'leased-dm';
     page.selectTab = vi.fn();
     await expect(openBotDm(page, '@dot', deadline())).resolves.toMatchObject(target);
-    expect(page.goto).toHaveBeenCalledOnce();
-    expect(page.selectTab).toHaveBeenCalledExactlyOnceWith('assigned-tab');
+    expect(page.goto).toHaveBeenCalledExactlyOnceWith('https://app.slack.com/client');
+    expect(page.selectTab).toHaveBeenCalledExactlyOnceWith('leased-dm');
   });
 
-  // Validate the exact original file action, not a lookalike host or another reply's file.
-  it('reads only the chosen file from its original Slack action', async () => {
-    const { page } = browser(header + thread());
+  // Slack can redirect to the right DM but defer rendering it when another run takes focus.
+  it('activates its own tab once when the DM stays unrendered after navigation', async () => {
+    vi.useFakeTimers();
+    const { page, setHtml } = browser('', dm);
+    const evaluate = page.evaluate.getMockImplementation();
+    page.evaluate.mockImplementation(async js => js === 'document.visibilityState' ? 'hidden' : evaluate(js));
+    page.evaluate.mockImplementationOnce(async () => 'visible'); // Still visible at the end of goto.
+    page.getActivePage = () => 'leased-dm';
+    page.selectTab = vi.fn(async () => { setHtml(header); });
+    const verified = expect(openBotDm(page, dm, Date.now() + 20_000)).resolves.toMatchObject(target);
+    await vi.runAllTimersAsync();
+    await verified;
+    expect(page.selectTab).toHaveBeenCalledExactlyOnceWith('leased-dm');
+  });
+
+  // The chosen file's download action mounts on hover, even when this tab is not in the foreground.
+  it('hovers only the verified file with a tab-scoped move before reading the action', async () => {
+    const { page, scroll, setHtml } = browser(header + thread(image('F1') + thumbnail('F2')));
+    page.cdp.mockImplementationOnce(async () => setHtml(header + thread()));
     const stop = deadline();
     await downloadReplyFile(page, target, root, replyTs, 'F2', stop);
+    expect(scroll).toHaveBeenCalledExactlyOnceWith('F2');
+    expect(page.cdp).toHaveBeenCalledExactlyOnceWith('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 50, y: 80 });
     expect(readBrowserImage).toHaveBeenCalledWith(page, 'https://files.slack.com/files-pri/TTEST-F2/download/image.png', 'F2', stop);
+  });
+
+  it('does not move the pointer for a file outside the first verified reply', async () => {
+    const { page, scroll } = browser(header + thread());
+    await expect(downloadReplyFile(page, target, root, '1700000000.000005', 'F3', deadline())).rejects.toThrow(/verified Slack reply/);
+    expect(scroll).not.toHaveBeenCalled();
+    expect(page.cdp).not.toHaveBeenCalled();
   });
 
   it('does not activate an untrusted image download link', async () => {

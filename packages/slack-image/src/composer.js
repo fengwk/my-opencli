@@ -1,10 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import { AuthRequiredError, CommandExecutionError, SessionBusyError, SessionLeaseRevokedError, SessionRecoveringError, TimeoutError } from '@jackwener/opencli/errors';
-import { activateOwnTab } from './browser-tab.js';
 
-// Like jimeng-agent, begin in an exclusive automation tab: clear the composer, type this prompt, then send.
-// Slack can hydrate old drafts even in a fresh tab, so the DM must be dedicated to automation.
+// Each run owns its tab lease, but Slack syncs drafts across tabs for the same account and DM.
 const SLACK_ORIGIN = 'https://app.slack.com';
 const UPLOAD_MARKER = 'data-opencli-slack-upload';
 const POLL_MS = 500;
@@ -20,7 +18,6 @@ const WAITING = {
   'wait:composer': 'Slack did not show the DM composer.',
   'wait:prompt': 'Slack did not retain the expected prompt.',
   'wait:files': 'Slack did not finish staging the expected attachments.',
-  'wait:hidden': 'The assigned Slack tab is hidden.',
   'wait:send-missing': 'Slack did not show a visible Send button.',
   'wait:send-disabled': 'The Slack Send button is disabled.',
   'wait:send-ambiguous': 'Slack showed multiple enabled Send buttons.',
@@ -37,7 +34,6 @@ function composerTask({ action, url, avatarPrefix, deadline, prompt, names, mark
   function inspect() {
     if (Date.now() >= deadline) return 'expired';
     if (location.href !== url) return 'context';
-    if (document.visibilityState !== 'visible') return 'wait:hidden';
     const visible = node => node.getClientRects().length > 0 && getComputedStyle(node).visibility === 'visible';
     const avatars = [...document.querySelectorAll('[data-qa="user-button"] img')].filter(visible);
     if (!avatars.length) return 'wait:composer';
@@ -69,6 +65,7 @@ function composerTask({ action, url, avatarPrefix, deadline, prompt, names, mark
   const { editor, gallery, sends, enabledSends, files, inputs, text } = state;
   if (action === 'read') return { status: 'ok', text, files };
   if (action === 'focus') {
+    if (!selectAll && (normalize(text) || files.length)) return 'draft';
     editor.focus();
     const selection = document.getSelection();
     if (!selection) return 'context';
@@ -92,6 +89,7 @@ function composerTask({ action, url, avatarPrefix, deadline, prompt, names, mark
     return 'removed';
   }
   if (action === 'mark') {
+    if (normalize(text) !== normalize(prompt) || files.length) return 'draft';
     const [input] = inputs;
     if (inputs.length !== 1 || input.matches(':disabled') || (uploadCount > 1 && !input.multiple)) return 'upload';
     input.setAttribute(markerAttribute, marker);
@@ -116,18 +114,24 @@ function composerTask({ action, url, avatarPrefix, deadline, prompt, names, mark
   if (enabledSends.length !== 1) return 'wait:send-ambiguous';
   if (action === 'ready') return 'ready';
   if (Date.now() >= deadline) return 'expired';
-  if (document.visibilityState !== 'visible') return 'wait:hidden';
   enabledSends[0].click();
   return 'clicked';
+}
+
+class DraftChangedError extends CommandExecutionError {
+  constructor() {
+    super('The Slack composer no longer held exactly this run\'s prompt and attachments.',
+      'No message was sent. Do not prepare concurrent requests in the same Slack DM.');
+  }
 }
 
 function failStatus(status) {
   const messages = {
     context: 'Could not verify the expected Slack DM composer. Open the correct Slack workspace in Chrome.',
-    draft: 'The Slack composer no longer held exactly this run\'s prompt and attachments.',
     upload: 'Could not locate an empty Slack attachment input.',
     expired: 'Slack composer did not become ready before the deadline.',
   };
+  if (status === 'draft') throw new DraftChangedError();
   if (status === 'account') throw new AuthRequiredError('app.slack.com', 'The Slack account in Chrome does not match the verified DM context.');
   if (Object.hasOwn(WAITING, status)) throw new CommandExecutionError(WAITING[status], 'No message was sent.');
   throw new CommandExecutionError(messages[status] ?? 'Could not verify the Slack composer.', 'No message was sent.');
@@ -163,29 +167,9 @@ async function run(page, action, context, props) {
   }
 }
 
-async function activate(page, deadline) {
-  checkDeadline(deadline);
-  try {
-    await activateOwnTab(page);
-  } catch (error) {
-    preserveLeaseError(error);
-    throw new CommandExecutionError('Could not activate the assigned Slack tab. Check the Chrome connection.', 'No message was sent.');
-  }
-}
-
 async function pause(deadline, ms = POLL_MS) {
   const remaining = deadline - Date.now();
   if (remaining > 0) await setTimeout(Math.min(ms, remaining));
-}
-
-// Run a mutating action; if the tab turned hidden, activate it and try once more.
-async function act(page, action, context, props) {
-  let result = await run(page, action, context, props);
-  if (result === 'wait:hidden') {
-    await activate(page, context.deadline);
-    result = await run(page, action, context, props);
-  }
-  return result;
 }
 
 // Read the composer once Slack shows it.
@@ -198,7 +182,6 @@ async function observe(page, context) {
     if (result?.status === 'ok') return result;
     status = result;
     if (!Object.hasOwn(WAITING, status)) failStatus(status);
-    if (status === 'wait:hidden') await activate(page, context.deadline);
     await pause(context.deadline);
   }
 }
@@ -211,7 +194,6 @@ async function waitReady(page, context, props) {
     status = await run(page, 'ready', context, props);
     if (status === 'ready') return;
     if (!Object.hasOwn(WAITING, status)) failStatus(status);
-    if (status === 'wait:hidden') await activate(page, context.deadline);
     await pause(context.deadline);
   }
 }
@@ -241,7 +223,7 @@ const isClean = state => normalize(state.text) === '' && state.files.length === 
 async function removeFiles(page, context, state) {
   let remaining = state.files.length;
   for (let removed = 0; remaining && removed < MAX_FILES; removed += 1) {
-    if (await act(page, 'remove-file', context) !== 'removed') {
+    if (await run(page, 'remove-file', context) !== 'removed') {
       throw new CommandExecutionError('Could not find Slack\'s Remove file control for an earlier attachment.', 'No message was sent.');
     }
     await pause(context.deadline, 800);
@@ -260,10 +242,10 @@ async function clearComposer(page, context) {
     if (pass === CLEAR_PASSES) break;
     await removeFiles(page, context, state);
     if (normalize(state.text)) {
-      const focused = await act(page, 'focus', context, { selectAll: true });
+      const focused = await run(page, 'focus', context, { selectAll: true });
       if (focused !== 'focused') failStatus(focused);
       if (pass === 0) await pressBackspace(page);
-      else await act(page, 'delete', context);
+      else await run(page, 'delete', context);
       await pause(context.deadline, 600);
     }
   }
@@ -271,21 +253,24 @@ async function clearComposer(page, context) {
 }
 
 async function fillPrompt(page, context, prompt) {
-  const focused = await act(page, 'focus', context, { selectAll: false });
+  const focused = await run(page, 'focus', context, { selectAll: false });
   if (focused !== 'focused') failStatus(focused);
   await typeText(page, prompt);
   const until = Math.min(context.deadline, Date.now() + TYPE_MS);
   do {
     await pause(until, 200);
-    if (normalize((await observe(page, context)).text) === normalize(prompt)) return;
+    const state = await observe(page, context);
+    const text = normalize(state.text);
+    if (state.files.length || (text && text !== normalize(prompt))) failStatus('draft');
+    if (text) return;
   } while (Date.now() < until);
   throw new CommandExecutionError('Slack did not keep the typed prompt.', 'No message was sent.');
 }
 
-async function attach(page, context, uploads) {
-  // CDP is a separate RPC; scope it to the input just checked in the visible DM.
+async function attach(page, context, prompt, uploads) {
+  // CDP is a separate RPC; scope it to the input checked in this tab's DM.
   const marker = randomUUID();
-  const status = await act(page, 'mark', context, { marker, markerAttribute: UPLOAD_MARKER, uploadCount: uploads.length });
+  const status = await run(page, 'mark', context, { prompt, marker, markerAttribute: UPLOAD_MARKER, uploadCount: uploads.length });
   if (status !== 'marked') failStatus(status);
   checkDeadline(context.deadline);
   try {
@@ -300,7 +285,7 @@ async function prepare(page, context, { prompt, uploads, deadline }) {
   await observe(page, { ...context, deadline: Math.min(deadline, Date.now() + COMPOSER_MS) });
   await clearComposer(page, context);
   await fillPrompt(page, context, prompt);
-  if (uploads.length) await attach(page, context, uploads);
+  if (uploads.length) await attach(page, context, prompt, uploads);
   const readyMs = uploads.length ? FILE_READY_MS : TEXT_READY_MS;
   const ready = { prompt, names: uploads.map(file => file.name) };
   await waitReady(page, { ...context, deadline: Math.min(deadline, Date.now() + readyMs) }, ready);
@@ -345,7 +330,6 @@ function composerContext(url, identity, deadline) {
 export async function sendPrompt(page, { url, identity, prompt, uploads = [], deadline }) {
   if (!normalize(prompt)) throw new CommandExecutionError('Provide a nonempty Slack prompt.');
   const context = composerContext(url, identity, deadline);
-  await activate(page, deadline);
 
   let ready;
   for (let attempt = 0; !ready; attempt += 1) {
@@ -353,7 +337,7 @@ export async function sendPrompt(page, { url, identity, prompt, uploads = [], de
       ready = await prepare(page, context, { prompt, uploads, deadline });
     } catch (error) {
       // Nothing is clicked while preparing. Like jimeng-agent, reload once and prepare again before giving up.
-      if (attempt > 0 || !(error instanceof CommandExecutionError || error instanceof TimeoutError)) throw error;
+      if (attempt > 0 || error instanceof DraftChangedError || !(error instanceof CommandExecutionError || error instanceof TimeoutError)) throw error;
       await reload(page, context);
     }
   }
@@ -367,7 +351,6 @@ export async function sendPrompt(page, { url, identity, prompt, uploads = [], de
     return 'unknown'; // The click may have happened.
   }
   if (status === 'clicked') return 'clicked';
-  if (status === 'wait:hidden' && Date.now() < deadline) await activate(page, deadline);
   // A structured status proves the page task returned before it clicked.
   if (Object.hasOwn(WAITING, status) || ['context', 'account', 'draft', 'expired'].includes(status)) failStatus(status);
   return 'unknown';

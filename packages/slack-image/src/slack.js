@@ -1,5 +1,5 @@
 import { readBrowserImage } from './browser-file.js';
-import { activateOwnTab, assertActiveTab, closeFreshTab, openFreshTab } from './browser-tab.js';
+import { activateOwnTab, confirmationPage } from './browser-tab.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 
@@ -11,7 +11,7 @@ const CONFIRM_MS = 24_000;
 const LIVE_CONFIRM_MS = 8_000;
 const REPLY_MS = 300_000;
 const POLL_MS = 8000;
-const THREAD_SETTLE_MS = 3000;
+const UI_SETTLE_MS = 3000;
 const UI_POLL_MS = 350;
 
 function slackUrl(input) {
@@ -93,9 +93,15 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
   }
   if (channelId !== expected.channelId || teamId !== expected.teamId || userId !== expected.userId ||
     (botName && nameKey(botName) !== nameKey(expected.botName))) return { state: 'mismatch' };
-  if (!appTab || !botName) return { state: url ? 'loading' : 'mismatch' };
+  if (!appTab || !botName) return { state: 'loading' };
   if (url && location.href !== url) return { state: 'route' };
   if (oldDocument !== undefined && performance.timeOrigin === oldDocument) return { state: 'loading' };
+  const reload = () => {
+    // Acknowledge before unloading, and recheck the exact route when the scheduled action runs.
+    setTimeout(() => { if (location.href === url && Date.now() < stop) location.reload(); }, 0);
+    return { state: 'reloading', documentOrigin: performance.timeOrigin };
+  };
+  if (action === 'refresh-confirm') return Date.now() < stop ? reload() : { state: 'pending' };
   const pane = qa(document, 'message_pane');
   const rowId = ts => `message-list_${ts}`;
   const tsPattern = /^\d{1,16}\.\d{6}$/;
@@ -129,11 +135,7 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
       button.click();
       return { state: 'opened', documentOrigin: performance.timeOrigin };
     }
-    if (action === 'reload' && reloadable && Date.now() < stop) {
-      // Acknowledge the one-shot action before unloading, and recheck the exact route at execution.
-      setTimeout(() => { if (location.href === url && Date.now() < stop) location.reload(); }, 0);
-      return { state: 'reloading', documentOrigin: performance.timeOrigin };
-    }
+    if (action === 'reload' && reloadable && Date.now() < stop) return reload();
     return { state: stale ? 'stale' : 'missing', openable, reloadable };
   }
   const rootAuthor = authorId(sender(root));
@@ -152,11 +154,19 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
       author = /^[UW][A-Z0-9]+$/.test(id ?? '') && nameKey(who.textContent) === nameKey(botName) && qa(row, 'message_sender_app_badge') ? id : undefined;
     } else if (!qa(row, 'thread_compact_gutter')?.classList.contains('p-thread_compact_gutter_generic--adjacent')) author = undefined;
     if (!author) continue;
-    const ids = [...new Set(all(row, 'a[data-qa="message_file_image_thumbnail"][data-file-id]')
-      .map(a => a.getAttribute('data-file-id')).filter(id => /^F[A-Z0-9]+$/.test(id)))];
+    const thumbnails = all(row, 'a[data-qa="message_file_image_thumbnail"][data-file-id]');
+    const ids = [...new Set(thumbnails.map(a => a.getAttribute('data-file-id')).filter(id => /^F[A-Z0-9]+$/.test(id)))];
     if (!ids.length) continue;
     if (action === 'thread') return { state: 'images', replyTs: ts, botUserId: author, ids };
-    if (action !== 'download' || ts !== replyTs || !ids.includes(fileId)) return { state: 'pending' };
+    if (ts !== replyTs || !ids.includes(fileId)) return { state: 'pending' };
+    if (action === 'locate-file') {
+      const thumbnail = thumbnails.find(a => a.getAttribute('data-file-id') === fileId && visible(a));
+      if (!thumbnail) return { state: 'pending' };
+      thumbnail.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+      const rect = thumbnail.getBoundingClientRect();
+      return { state: 'file-point', x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    }
+    if (action !== 'download') return { state: 'pending' };
     const links = all(row, 'a[data-qa="download_action"][href]').filter(a => {
       const href = new URL(a.href);
       return href.origin === 'https://files.slack.com' && !href.username && !href.password &&
@@ -170,7 +180,7 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
 
 async function inspect(page, args) {
   const js = `(${slackUi})(${JSON.stringify(args)})`;
-  return args.action === 'open' || args.action === 'reload' ? page.evaluateOnce(js) : page.evaluate(js);
+  return ['open', 'reload', 'locate-file', 'refresh-confirm'].includes(args.action) ? page.evaluateOnce(js) : page.evaluate(js);
 }
 
 function verify(state) {
@@ -194,9 +204,17 @@ async function goto(page, url) {
 }
 
 async function uiContext(page, deadline, predicate, selector) {
+  const settle = Date.now() + UI_SETTLE_MS;
+  let activated = false;
   const result = await until(deadline, 350, async () => {
     const state = await inspect(page, { action: 'context', selector });
-    return state?.state === 'context' && predicate(state) ? state : null;
+    if (state?.state === 'context' && predicate(state)) return state;
+    if (!activated && Date.now() >= settle && Date.now() < deadline) {
+      // The Slack landing route can redirect after goto; another run may have taken the foreground.
+      activated = true;
+      await activateOwnTab(page);
+    }
+    return null;
   });
   if (!result) {
     const state = await inspect(page, { action: 'context' });
@@ -233,25 +251,29 @@ export function conversationUrl(target) {
 export async function confirmBrowserSend(page, target, requestId, deadline) {
   const started = Date.now();
   const stop = Math.min(deadline, started + CONFIRM_MS);
-  const find = untilMs => until(untilMs, 500, async () => {
-    const state = await inspect(page, { action: 'confirm', expected: target, requestId });
+  const find = (source, untilMs, oldDocument) => until(untilMs, 500, async () => {
+    const state = await inspect(source, { action: 'confirm', expected: target, requestId, oldDocument });
     verify(state);
     if (state?.state === 'ambiguous') throw new CommandExecutionError('More than one Slack message matches this request. Do not resend.');
     return state?.state === 'confirmed' ? state : null;
   });
-  let result = await find(Math.min(stop, started + LIVE_CONFIRM_MS));
+  let result = await find(page, Math.min(stop, started + LIVE_CONFIRM_MS));
   if (!result && Date.now() < stop) {
-    // The sending tab may keep displaying stale history after a successful Send. Read the
-    // same DM once in a fresh tab without reloading, closing, or changing the sending tab.
-    const probe = await openFreshTab(page);
+    // A stale sending tab might never render its new message. The read-only check uses a
+    // different lease, so the sending tab remains untouched and unavailable for reuse.
+    const probe = confirmationPage(page);
     try {
-      if (Date.now() < stop) {
-        await goto(page, conversationUrl(target));
-        assertActiveTab(page, probe.id);
-        result = await find(stop);
+      const url = conversationUrl(target);
+      await goto(probe, url);
+      result = await find(probe, Math.min(stop, Date.now() + UI_SETTLE_MS));
+      if (!result && Date.now() < stop) {
+        // The pool can return a warm tab already at this URL, so goto may not refresh its history.
+        const refreshed = await inspect(probe, { action: 'refresh-confirm', expected: target, url, stop });
+        verify(refreshed);
+        result = await find(probe, stop, refreshed?.documentOrigin);
       }
     } finally {
-      await closeFreshTab(page, probe);
+      await probe.closeWindow().catch(() => {});
     }
   }
   if (!result) throw new CommandExecutionError('Could not confirm the sent message. Check the Bot DM before retrying.');
@@ -266,7 +288,10 @@ export async function confirmBrowserSend(page, target, requestId, deadline) {
 
 export async function openLinkedDm(page, reference, deadline) {
   const stop = Math.min(deadline, Date.now() + ROUTE_MS);
-  await goto(page, reference.url);
+  // Open the DM before its Thread, even when the link was already a canonical Thread URL.
+  // A hidden tab landing directly on the Thread can stay on an unrendered message list.
+  const url = reference.teamId ? dmUrl(reference.teamId, reference.channelId) : reference.url;
+  await goto(page, url);
   return uiContext(page, stop, s => s.channelId === reference.channelId && (!reference.teamId || s.teamId === reference.teamId) && s.appTab && s.botName);
 }
 
@@ -281,7 +306,8 @@ export async function waitForReply(page, target, messageTs, deadline) {
   let openedDocument;
   let oldDocument;
   let matched = false;
-  let settleUntil = started + THREAD_SETTLE_MS;
+  let activatedStalledTab = false;
+  let settleUntil = started + UI_SETTLE_MS;
 
   while (Date.now() < stop) {
     const state = await inspect(page, { ...args, action: 'thread', openedDocument, oldDocument });
@@ -293,8 +319,16 @@ export async function waitForReply(page, target, messageTs, deadline) {
       // A workspace permalink redirect (or a fresh send) can leave us on the plain DM.
       navigated = true;
       await goto(page, url);
-      settleUntil = Date.now() + THREAD_SETTLE_MS;
+      settleUntil = Date.now() + UI_SETTLE_MS;
       continue;
+    }
+    if (!activatedStalledTab && !matched && Date.now() >= settleUntil && !state?.openable && !state?.reloadable) {
+      // Another request may have selected its own tab just as this document was loading.
+      activatedStalledTab = true;
+      if (await activateOwnTab(page)) {
+        settleUntil = Date.now() + UI_SETTLE_MS;
+        continue;
+      }
     }
     if (!reloaded && Date.now() >= settleUntil) {
       const action = !tapped && state?.openable ? 'open' : state?.reloadable ? 'reload' : null;
@@ -308,7 +342,7 @@ export async function waitForReply(page, target, messageTs, deadline) {
         if (result?.state === 'opened') openedDocument = result.documentOrigin;
         // Do not trust rows from the document that is still waiting to unload.
         if (result?.state === 'reloading') oldDocument = result.documentOrigin;
-        settleUntil = Date.now() + THREAD_SETTLE_MS;
+        settleUntil = Date.now() + UI_SETTLE_MS;
         continue;
       }
     }
@@ -321,10 +355,14 @@ export async function waitForReply(page, target, messageTs, deadline) {
 }
 
 export async function downloadReplyFile(page, target, messageTs, replyTs, fileId, deadline) {
-  const rowId = `${target.channelId}-${messageTs}-thread-list-Thread_${replyTs}`;
-  await activateOwnTab(page);
-  await page.hover(`[id="${rowId}"] [data-qa="message_file_image_thumbnail"][data-file-id="${fileId}"]`);
   const args = { action: 'download', expected: target, messageTs, replyTs, fileId, url: threadRoute(target, messageTs) };
+  const point = await inspect(page, { ...args, action: 'locate-file' });
+  verify(point);
+  if (point?.state !== 'file-point' || Date.now() >= deadline) {
+    throw new CommandExecutionError('Could not locate the image in the verified Slack reply.');
+  }
+  // This move goes to the leased target even when a concurrent job's tab is visible.
+  await page.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y });
   const ready = await until(Math.min(deadline, Date.now() + 3000), 150, async () => {
     const state = await inspect(page, args);
     verify(state);
