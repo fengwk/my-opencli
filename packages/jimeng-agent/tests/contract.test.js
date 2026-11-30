@@ -800,6 +800,7 @@ describe('jimeng-agent/contract — canonical payload shape', () => {
       'audioPaths',
       'duration',
       'imagePaths',
+      'maxCredits',
       'mentions',
       'modelVersion',
       'prompt',
@@ -810,8 +811,9 @@ describe('jimeng-agent/contract — canonical payload shape', () => {
       'workspace',
     ].sort());
     // Double-check: no extra keys, no missing keys.
-    expect(Object.keys(out)).toHaveLength(14);
+    expect(Object.keys(out)).toHaveLength(15);
     expect(out.submit).toBe(false);
+    expect(out.maxCredits).toBeNull();
     expect(out.assetId).toMatch(/^[0-9a-f]{16}$/);
   });
 

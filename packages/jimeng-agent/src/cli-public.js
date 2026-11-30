@@ -9,6 +9,7 @@ const CLI_ARG_ALIASES = Object.freeze({
   'record-id': 'record_id',
   'search-key': 'search_key',
   'max-pages': 'max_pages',
+  'max-credits': 'max_credits',
 });
 
 export function kebabCase(name) {

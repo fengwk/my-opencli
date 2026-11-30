@@ -405,7 +405,9 @@ generations and picks whichever the live page exposes:
 Only the site's own fallback input is used — nothing is uploaded outside the
 visible UI, and no file chooser is intercepted at the browser-protocol level.
 The reference card remove control is likewise resolved through both contracts
-(`[data-reference-remove-button="true"]` or `.remove-button-*`).
+(`[data-reference-remove-button="true"]` or `.remove-button-*`). If earlier
+reference media cannot be cleared and verified, the adapter stops before the
+first upload. Empty upload slots are allowed.
 
 ### Window and tab visibility
 
@@ -496,6 +498,40 @@ Failure phase: `checkpoint`. This gate does **not** reopen or re-check the Auto 
   `conversation-id`, and `submit-request-count`.
 - Successful prepare results include `checkpoint-ok: true`, `submitted: false`, and `confirmation: 'none'`.
 - Confirmed submit results include `checkpoint-ok: true`, `submitted: true`, `confirmation: 'ack_confirmed'`, `thread-id`, and `conversation-id`.
+
+## Credit confirmation
+
+With `video --submit 1`, a confirmed submit ACK means the conversation accepted
+the request, not necessarily that video generation has been queued. `video`
+briefly waits for the assistant reply immediately after the user message with
+this `asset-id`. Set `--max-credits <integer >= 0>` to allow one click on that
+reply's `全部生成` button, and only for a single-video card whose integer total
+is at or below the budget. Without the flag, `video` never clicks a card.
+The budget applies only to confirmation cards; it does not limit tasks that
+Jimeng starts without a card.
+
+To confirm an existing turn without sending another message:
+
+```bash
+opencli jimeng-agent confirm \
+  --workspace <workspace-id> \
+  --asset-id b7e4f19a2c0d5e68 \
+  --max-credits 90
+```
+
+Both commands return `credits` (observed card total or `null`), `card-clicked`
+(boolean; at most one click), `max-credits` (the supplied budget or `null`),
+and `generation`:
+
+| `generation` | Meaning |
+|---|---|
+| `not_submitted` | `video --submit 0`; no generation request was sent. |
+| `queued` | The matching reply shows submission or a queue indicator. |
+| `card_pending` | A single-video card is visible, but was not clicked (no budget, disabled button, or no non-replaying browser operation). |
+| `over_budget` | The visible total exceeds `--max-credits`. |
+| `card_mismatch` | The card does not unambiguously offer one video at an integer total. |
+| `click_unverified` | A click was attempted, but submission or queueing could not be verified. Inspect Jimeng before retrying; do not resubmit. |
+| `unknown` | No card or queue signal could be safely attributed to this turn within the wait. |
 
 ## Status / download
 

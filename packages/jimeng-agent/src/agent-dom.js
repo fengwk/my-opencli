@@ -28,6 +28,8 @@ import {
   normalizePromptValidationText as normalizeCheckpointText,
 } from './checkpoint.js';
 
+import { generationResult, observeGeneration } from './credit-confirm-dom.js';
+
 import {
   JIMENG_CONVERSATION_PATH,
   classifySubmitAck,
@@ -265,7 +267,8 @@ export function chooseRetryPlan({
 
 /**
  * Navigate, configure Agent + Auto/video preference, upload all references,
- * and populate the prompt with rich mention nodes. No submission is performed.
+ * and populate the prompt with rich mention nodes. Optionally submit after
+ * the checkpoint and observe generation only after a confirmed ACK.
  */
 export async function prepareJimengAgentAsk(page, canonical, preparedAssets, options = {}) {
   assertPageCapabilities(page);
@@ -291,6 +294,7 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
   // are otherwise invisible to clearReferenceAssets (X only on hover) and
   // would inflate the referenceCount for the next upload.
   let workspaceTarget = await openWorkspace(page, workspaceUrl);
+  let prepared;
 
   while (true) {
     try {
@@ -341,7 +345,7 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
         }
       }
 
-      return {
+      prepared = {
         status: submitted ? 'submitted' : 'prepared',
         workspace: canonical.workspace,
         workspaceUrl,
@@ -356,6 +360,7 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
         conversationId: submitResult?.conversationId ?? '',
         submitRequestCount: submitResult?.submitRequestCount ?? (submitted ? 1 : 0),
       };
+      break;
     } catch (err) {
       const failure = normalizePreparationError(err, uploads.length);
       // Only an upload resume needs surface evidence. A tab-identity failure,
@@ -434,6 +439,13 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
       workspaceTarget = await openWorkspace(page, workspaceUrl);
     }
   }
+
+  // An ACK is final for the send path. Card observation/clicking must never
+  // enter the preparation retry loop, even if the tab or bridge fails.
+  const generation = prepared.submitted
+    ? await observeGeneration(page, canonical, workspaceUrl, workspaceTarget)
+    : generationResult('not_submitted', canonical.maxCredits);
+  return { ...prepared, ...generation };
 }
 
 /**
@@ -483,7 +495,8 @@ async function collectDockReferenceSnapshot(page, alertBaselineMarker = '') {
           return group ? group.getAttribute('style') || '' : '';
         })(),
         descendants: [...strip.querySelectorAll('[class]')].map((el) => {
-          const media = el.querySelector('img[src], video[src], audio[src]');
+          const media = el.querySelector('img[src], video[src], audio[src]')
+            || el.querySelector('video source[src], audio source[src], video[poster]');
           const rect = el.getBoundingClientRect();
           return {
             classes: [...el.classList],
@@ -521,7 +534,7 @@ async function collectDockReferenceSnapshot(page, alertBaselineMarker = '') {
         };
       })
       .filter((alert) => alert.text);
-    return { ok: true, editorTop, alerts: scopedAlerts, strips };
+    return { ok: true, editorFound: !!editor, editorTop, alerts: scopedAlerts, strips };
   })()`);
 
   if (!raw?.ok) {
@@ -565,6 +578,7 @@ async function collectDockReferenceSnapshot(page, alertBaselineMarker = '') {
 
   return {
     ok: true,
+    editorFound: raw.editorFound,
     editorTop: raw.editorTop,
     alerts: raw.alerts || [],
     strips: raw.strips.length,
@@ -1200,20 +1214,28 @@ async function markPreferenceControl(page, marker) {
 
 async function clearInitialDraftState(page) {
   await clearComposer(page, 'clear-initial');
-  const { keptSlots } = await clearReferenceAssets(page);
+  await clearReferenceAssets(page);
   const composer = await getComposerClearState(page);
-  const surface = await probeJimengAgentSurface(page);
-  // Empty upload slots cannot be removed by the UI; they are tolerated as
-  // baseline because they expose no asset to the mention picker. Any other
-  // leftover card would shift @图片N numbering and fails the cleanup.
-  if (!composer.empty || surface.referenceCount !== keptSlots) {
+  if (!composer.empty) {
     throw phaseError(
       'clear-initial',
-      `Jimeng initial draft cleanup was incomplete (${composer.textLength} text character(s), ${composer.mentionCount} mention node(s), ${surface.referenceCount} reference card(s), ${keptSlots} unremovable slot(s))`,
-      'No generation was submitted. Inspect the visible composer and reference strip before retrying.',
+      `Jimeng initial draft cleanup was incomplete (${composer.textLength} text character(s), ${composer.mentionCount} mention node(s))`,
+      'No generation was submitted. Inspect the visible composer before retrying.',
     );
   }
-  return keptSlots;
+  assertNoDraftReferences(await collectDockReferenceSnapshot(page));
+}
+
+function assertNoDraftReferences(dock) {
+  // An empty upload slot is acceptable, but a preview, in-flight card or more
+  // entry is not. Never treat a missing/failed probe as an empty composer.
+  if (dock.ok && dock.editorFound && !dock.hasCollapsedMoreEntry && !(dock.countFromStyle > dock.count)
+    && dock.cards.every((card) => isUploadSlotEntry(card) && !card.mediaSrc && !card.hasSpin && !card.hasMask)) return;
+  throw phaseError(
+    'clear-references',
+    'Could not verify that the Jimeng composer has no leftover reference media; stopped before uploading.',
+    'No generation was submitted. Remove any remaining reference media from the visible draft before retrying.',
+  );
 }
 
 /**
@@ -1228,11 +1250,8 @@ async function clearInitialDraftState(page) {
  * `.remove-button-<hash>` element resolve.
  *
  * Empty upload slots (draft references whose media is gone) expose no remove
- * control and cannot be cleared; they are kept and reported as `keptSlots` so
- * callers can treat them as baseline (they expose no asset to the mention
- * picker and do not shift @图片N numbering).
- *
- * Returns { removed, keptSlots }.
+ * control and cannot be cleared; they expose no asset to the mention picker
+ * and do not shift @图片N numbering.
  */
 async function markReferenceRemoveControl(page, marker) {
   return page.evaluate(`(() => {
@@ -1255,7 +1274,7 @@ async function clearReferenceAssets(page) {
   const maxReferences = 24;
   for (let removed = 0; removed < maxReferences; removed += 1) {
     const before = await collectDockReferenceSnapshot(page);
-    if (before.count === 0) return { removed, keptSlots: 0 };
+    if (before.count === 0) return;
 
     const removable = before.cards.find((entry) => (
       entry.identity
@@ -1263,10 +1282,7 @@ async function clearReferenceAssets(page) {
       && entry.height > 0
       && !isUploadSlotEntry(entry)
     ));
-    if (!removable) {
-      // Only empty upload slots remain — nothing can be removed.
-      return { removed, keptSlots: before.count };
-    }
+    if (!removable) return; // The caller verifies that only empty slots remain.
 
     // Pass 1: hover the group so the remove buttons render into the DOM.
     await page.cdp('Input.dispatchMouseEvent', {
@@ -1490,6 +1506,7 @@ async function uploadReferenceAssets(page, assets, uploads, startAssetIndex) {
   for (let index = startAssetIndex; index < assets.length; index += 1) {
     const asset = assets[index];
     const before = await collectDockReferenceSnapshot(page);
+    if (index === 0) assertNoDraftReferences(before);
     const mediaCardCount = countVisibleMediaReferences(before.cards);
     const hiddenImages = getHiddenImageSources(before, mediaCardCount, assets.slice(0, index), uploads);
     const prefixConfirmed = hiddenImages

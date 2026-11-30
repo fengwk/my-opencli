@@ -48,6 +48,15 @@ describe('jimeng-agent/video command registration', () => {
     expect(() => videoCommand.validateArgs(validArgs({ ratio: '7:7' }))).toThrow(ArgumentError);
   });
 
+  it('validates a non-negative credit budget before opening a session', () => {
+    // An omitted budget is allowed, but a malformed explicit budget is not.
+    expect(() => videoCommand.validateArgs(validArgs({ 'max-credits': '0' }))).not.toThrow();
+    for (const value of [-1, 12.5, 'abc', '', Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => videoCommand.validateArgs(validArgs({ 'max-credits': value }))).toThrow(ArgumentError);
+    }
+    expect(videoCommand.columns).toEqual(expect.arrayContaining(['generation', 'credits', 'card-clicked', 'max-credits']));
+  });
+
   it('declares checkpoint and submit outcome columns with prepare-first semantics', () => {
     expect(videoCommand.columns).toContain('submitted');
     expect(videoCommand.columns).toContain('checkpoint-ok');

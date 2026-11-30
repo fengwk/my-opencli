@@ -137,6 +137,7 @@ const CANONICAL_KEYS = Object.freeze([
   'modelVersion',
   'retry',
   'submit',
+  'maxCredits',
   'assetId',
   'assets',
   'mentions',
@@ -159,6 +160,7 @@ const CANONICAL_KEYS = Object.freeze([
  * @param {string} kwargs.model_version required; must be one of {@link MODEL_VERSIONS}
  * @param {number|string} [kwargs.retry] non-negative integer; default 0
  * @param {number|string|boolean} [kwargs.submit] 0/1 or false/true; default false
+ * @param {number|string} [kwargs.max_credits] non-negative integer; default null
  * @returns {object} canonical payload — see {@link CANONICAL_KEYS}
  */
 export function normalizeAskArgs(kwargs = {}) {
@@ -176,6 +178,7 @@ export function normalizeAskArgs(kwargs = {}) {
   const duration = normalizeDuration(kwargs.duration);
   const retry = normalizeRetry(kwargs.retry);
   const submit = normalizeSubmit(kwargs.submit);
+  const maxCredits = normalizeMaxCredits(kwargs.max_credits);
 
   const imagePaths = normalizeAssetList(kwargs.image, 'image', '--image');
   const videoPaths = normalizeAssetList(kwargs.video, 'video', '--video');
@@ -219,6 +222,7 @@ export function normalizeAskArgs(kwargs = {}) {
     modelVersion,
     retry,
     submit,
+    maxCredits,
     assetId,
     assets,
     mentions,
@@ -229,6 +233,16 @@ export function normalizeAskArgs(kwargs = {}) {
   // future edit accidentally removes/renames a canonical key.
   assertCanonicalShape(result);
   return result;
+}
+
+export function normalizeConfirmArgs(kwargs = {}) {
+  const workspace = requireNonBlankStringField(kwargs, 'workspace');
+  const assetId = requireNonBlankStringField(kwargs, 'asset_id').toLowerCase();
+  if (!/^[a-f0-9]{16}$/.test(assetId)) {
+    throw new ArgumentError('Invalid --asset-id: expected 16 hexadecimal characters',
+      'Use the asset-id returned by jimeng-agent video.');
+  }
+  return { workspace, assetId, maxCredits: normalizeMaxCredits(kwargs.max_credits, true) };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -347,6 +361,16 @@ function normalizeRetry(raw) {
     );
   }
   return n;
+}
+
+function normalizeMaxCredits(raw, required = false) {
+  if ((raw === undefined || raw === null) && !required) return null;
+  const value = typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw) : raw;
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new ArgumentError('Invalid --max-credits: expected a non-negative integer',
+      'Pass --max-credits as 0 or a positive integer.');
+  }
+  return value;
 }
 
 function normalizeSubmit(raw) {
