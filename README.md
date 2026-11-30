@@ -2,6 +2,12 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.79
+
+- If the verified Slack Thread still shows no image near the deadline, `slack-image` refreshes that Thread once to catch replies missing from the live page. The 8-second polling and 300-second reply limit are unchanged. No prompt is resent.
+- Check that the requested Bot DM is ready after navigation, rather than spending the readiness budget during navigation. DM verification errors now distinguish a workspace or conversation mismatch from missing Bot controls.
+- All six plugin versions are aligned at `0.1.79`. Only `slack-image` behavior changed. Update the installed plugin on Hub and refresh the command catalog.
+
 ## v0.1.78
 
 - `slack-image generate` now uses the same ephemeral tab allocation as `chatgpt-agent ask`: overlapping requests get separate tabs, and later requests can reuse idle tabs. On Hub, concurrency remains subject to the profile's configured limit. Use different Bot DMs for parallel tests; prepare requests to the same Slack account and DM one at a time because Slack syncs that draft across tabs.

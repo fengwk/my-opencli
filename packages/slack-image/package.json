@@ -1,6 +1,6 @@
 {
   "name": "opencli-plugin-slack-image",
-  "version": "0.1.78",
+  "version": "0.1.79",
   "private": true,
   "type": "module",
   "description": "Slack Bot DM image generation, editing, and original-thread download",
