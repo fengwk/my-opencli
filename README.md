@@ -2,6 +2,11 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.80
+
+- `slack-image generate` gives its separate read-only confirmation tab up to 24 seconds to inspect messages after navigation. Slow navigation no longer consumes that window. If the verified DM history is still stale, the plugin can refresh the confirmation tab once without touching the sending tab or resending the prompt.
+- Verified with two parallel slow navigations in an isolated Chrome profile: both confirmations succeeded. All six plugin versions are aligned at `0.1.80`; only `slack-image` behavior changed. Update the installed plugin on Hub and refresh the command catalog.
+
 ## v0.1.79
 
 - If the verified Slack Thread still shows no image near the deadline, `slack-image` refreshes that Thread once to catch replies missing from the live page. The 8-second polling and 300-second reply limit are unchanged. No prompt is resent.
