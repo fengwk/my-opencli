@@ -2,6 +2,12 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.78
+
+- `slack-image generate` now uses the same ephemeral tab allocation as `chatgpt-agent ask`: overlapping requests get separate tabs, and later requests can reuse idle tabs. On Hub, concurrency remains subject to the profile's configured limit. Use different Bot DMs for parallel tests; prepare requests to the same Slack account and DM one at a time because Slack syncs that draft across tabs.
+- Clear stale composer text and attachments before preparing a request. Stop if another draft is detected during preparation. Send at most once; when the sending tab does not show the message, confirm the exact request in a separately leased tab without modifying the sending tab. Recover a sent request with `wait`, not a second send.
+- Verified tab isolation and reuse with an isolated browser fixture, and downloaded images from two existing Slack Threads in parallel without sending a message to real Slack. Align all six plugin versions at `0.1.78`; only `slack-image` behavior changes. Update the installed plugin on Hub and refresh the command catalog.
+
 ## v0.1.77
 
 - Fix `slack-image` missing an image reply that Slack had already posted. A tab can show a different Thread in the side panel while the address and reply button are correct, so the old wait only re-clicked until its 300-second limit. The plugin now opens the exact Thread URL, clicks the reply button once, and reloads that exact URL once if another Thread is still shown. The 8-second polling and 300-second reply limit are unchanged, and the prompt is never resent.
