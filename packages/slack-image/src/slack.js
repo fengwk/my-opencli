@@ -7,8 +7,9 @@ const APP = 'https://app.slack.com';
 const DM_PATH = /^\/client\/(T[A-Z0-9]+)\/(D[A-Z0-9]+)\/?$/;
 const TS = /^\d{1,16}\.\d{6}$/;
 const ROUTE_MS = 20_000;
-const CONFIRM_MS = 24_000;
 const LIVE_CONFIRM_MS = 8_000;
+const PROBE_CONFIRM_MS = 24_000;
+const CONFIRM_POLL_MS = 500;
 const REPLY_MS = 300_000;
 const REPLY_RECHECK_MS = 30_000;
 const POLL_MS = 8000;
@@ -102,20 +103,19 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
     setTimeout(() => { if (location.href === url && Date.now() < stop) location.reload(); }, 0);
     return { state: 'reloading', documentOrigin: performance.timeOrigin };
   };
-  if (action === 'refresh-confirm') return Date.now() < stop ? reload() : { state: 'pending' };
   const pane = qa(document, 'message_pane');
   const rowId = ts => `message-list_${ts}`;
   const tsPattern = /^\d{1,16}\.\d{6}$/;
   const sender = row => qa(row, 'message_sender_name');
   const authorId = el => el?.getAttribute('data-message-sender');
-  if (action === 'confirm') {
-    if (!pane) return { state: 'pending' };
+  if (action === 'confirm' || action === 'refresh-confirm') {
+    if (!pane) return { state: 'loading' };
     const roots = all(pane, '[data-qa="virtual-list-item"][id^="message-list_"]').filter(row => {
       const text = qa(row, 'message-text')?.textContent.trim();
       return authorId(sender(row)) === userId && tsPattern.test(row.id.slice('message-list_'.length)) && text?.startsWith(`请求编号 ${requestId} `);
     });
     if (roots.length > 1) return { state: 'ambiguous' };
-    if (!roots.length) return { state: 'pending' };
+    if (!roots.length) return action === 'refresh-confirm' && Date.now() < stop ? reload() : { state: 'pending' };
     const root = roots[0];
     return { state: 'confirmed', ts: root.id.slice('message-list_'.length), permalink: root.querySelector('a.c-timestamp')?.href ?? null };
   }
@@ -260,34 +260,63 @@ export function conversationUrl(target) {
 }
 
 export async function confirmBrowserSend(page, target, requestId, deadline) {
-  const started = Date.now();
-  const stop = Math.min(deadline, started + CONFIRM_MS);
-  const find = (source, untilMs, oldDocument) => until(untilMs, 500, async () => {
-    const state = await inspect(source, { action: 'confirm', expected: target, requestId, oldDocument });
+  const read = async (source, args) => {
+    const state = await inspect(source, { action: 'confirm', expected: target, requestId, ...args });
     verify(state);
     if (state?.state === 'ambiguous') throw new CommandExecutionError('More than one Slack message matches this request. Do not resend.');
+    return state;
+  };
+  let result = await until(Math.min(deadline, Date.now() + LIVE_CONFIRM_MS), CONFIRM_POLL_MS, async () => {
+    const state = await read(page);
     return state?.state === 'confirmed' ? state : null;
   });
-  let result = await find(page, Math.min(stop, started + LIVE_CONFIRM_MS));
-  if (!result && Date.now() < stop) {
-    // A stale sending tab might never render its new message. The read-only check uses a
-    // different lease, so the sending tab remains untouched and unavailable for reuse.
+  let sawHistory = false;
+  let openedProbe = false;
+  if (!result && Date.now() < deadline) {
+    // A stale sending tab might never render its new message. Never navigate or reload it here.
     const probe = confirmationPage(page);
     try {
       const url = conversationUrl(target);
       await goto(probe, url);
-      result = await find(probe, Math.min(stop, Date.now() + UI_SETTLE_MS));
-      if (!result && Date.now() < stop) {
-        // The pool can return a warm tab already at this URL, so goto may not refresh its history.
-        const refreshed = await inspect(probe, { action: 'refresh-confirm', expected: target, url, stop });
-        verify(refreshed);
-        result = await find(probe, stop, refreshed?.documentOrigin);
-      }
+      openedProbe = true;
+      // Browser Bridge navigation can take about 15s. Give the probe its own DOM budget after it lands.
+      const started = Date.now();
+      const stop = Math.min(deadline, started + PROBE_CONFIRM_MS);
+      let refreshAt = started + UI_SETTLE_MS;
+      let checkedVisibility = false;
+      let triedRefresh = false;
+      let oldDocument;
+      result = await until(stop, CONFIRM_POLL_MS, async () => {
+        const state = await read(probe, { oldDocument });
+        if (state?.state === 'confirmed') return state;
+        sawHistory ||= state?.state === 'pending';
+        if (Date.now() < refreshAt || Date.now() >= stop) return null;
+        if (!checkedVisibility) {
+          checkedVisibility = true;
+          // Another lease may have taken the foreground since goto(). Only activate this probe.
+          if (await activateOwnTab(probe)) {
+            refreshAt = Date.now() + UI_SETTLE_MS;
+            return null;
+          }
+        }
+        if (state?.state === 'pending' && !triedRefresh && Date.now() + UI_SETTLE_MS < stop) {
+          // A warm tab can hold old history. Recheck for the message in the same task that refreshes.
+          triedRefresh = true;
+          const refreshed = await read(probe, { action: 'refresh-confirm', url, stop });
+          if (refreshed?.state === 'confirmed') return refreshed;
+          oldDocument = refreshed?.documentOrigin;
+        }
+        return null;
+      });
     } finally {
       await probe.closeWindow().catch(() => {});
     }
   }
-  if (!result) throw new CommandExecutionError('Could not confirm the sent message. Check the Bot DM before retrying.');
+  if (!result) {
+    const hint = sawHistory ? 'The verification tab opened the DM but did not show a matching message.' : openedProbe
+      ? 'The verification tab did not show the DM message pane before the deadline.' : 'The command deadline expired before a separate verification tab could check the DM.';
+    throw new CommandExecutionError('Could not confirm the sent message. Check the Bot DM before retrying.', hint);
+  }
   if (result.permalink) {
     try {
       const link = parseMessageLink(result.permalink);
