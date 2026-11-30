@@ -92,6 +92,17 @@ export const videoCommand = cli({
       choices: [0, 1],
       help: '0 = prepare only after green checkpoint (default); 1 = formally submit generation after checkpoint passes',
     },
+    {
+      name: 'asset-id',
+      valueRequired: true,
+      help: 'Optional 16-character hexadecimal asset id (defaults to a generated id)',
+    },
+    {
+      name: 'max-credits',
+      // Validate the raw value; OpenCLI's int coercion maps blank input to 0.
+      valueRequired: true,
+      help: 'Maximum credits for automatic confirmation of a one-video card after submit (default: do not click)',
+    },
   ],
   columns: cliColumns([
     'status',
@@ -107,6 +118,10 @@ export const videoCommand = cli({
     'threadId',
     'conversationId',
     'submitRequestCount',
+    'generation',
+    'credits',
+    'cardClicked',
+    'maxCredits',
   ]),
   validateArgs: (kwargs) => {
     normalizeAskArgs(fromCliArgs(kwargs));

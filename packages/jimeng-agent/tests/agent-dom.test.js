@@ -4,6 +4,8 @@ import { load } from 'cheerio';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 
+import { confirmCommand } from '../confirm.js';
+import { observeGeneration } from '../src/credit-confirm-dom.js';
 import {
   JIMENG_GENERATE_URL,
   assertSubmitCapabilities,
@@ -122,6 +124,7 @@ function createPreferencePage(options = {}) {
       </div>
       ${state.open ? `<div role="tooltip">${state.kind === 'legacy' ? legacyPanel : currentPanel}</div>` : ''}
       ${state.referenceMenuOpen ? state.referenceMenuHtml : ''}
+      ${state.chatHtml || ''}
     </body></html>`);
     const wrappers = new WeakMap();
     HTMLElement = class {
@@ -130,13 +133,23 @@ function createPreferencePage(options = {}) {
       querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
       closest(selector) { const found = $(this.node).closest(selector)[0]; return found ? wrap(found) : null; }
       matches(selector) { return $(this.node).is(selector); }
+      click() { clickTarget(this); }
       contains(other) { return this.node === other.node || $(this.node).find('*').toArray().includes(other.node); }
       get parentElement() { return this.node.parent?.type === 'tag' ? wrap(this.node.parent) : null; }
       get children() { return $(this.node).children().toArray().map(wrap); }
       get classList() { return (this.node.attribs.class || '').split(/\s+/).filter(Boolean); }
       get className() { return this.node.attribs.class || ''; }
-      get innerText() { return $(this.node).text(); }
+      get innerText() {
+        const value = this.textContent;
+        return state.collapseInnerText ? value.replace(/\s+/g, ' ').trim() : value;
+      }
       get textContent() { return $(this.node).text(); }
+      get nodeType() { return 1; }
+      get childNodes() {
+        return this.node.children.map((child) => child.type === 'text'
+          ? { nodeType: 3, textContent: child.data }
+          : child.attribs ? wrap(child) : { nodeType: 8 });
+      }
       cloneNode() { return wrap($(this.node).clone()[0]); }
       remove() { $(this.node).remove(); }
       replaceWith(node) { $(this.node).replaceWith(node); }
@@ -161,6 +174,7 @@ function createPreferencePage(options = {}) {
     }
     document = {
       body: state.loading ? null : wrap($('body')[0]),
+      visibilityState: 'visible',
       activeElement: null,
       querySelectorAll: (selector) => $(selector).toArray().map(wrap),
       querySelector: (selector) => $(selector).toArray().map(wrap)[0] || null,
@@ -168,7 +182,10 @@ function createPreferencePage(options = {}) {
     };
     window = {
       innerHeight: 1000,
-      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      getComputedStyle: (el) => ({
+        display: 'block', visibility: 'visible', opacity: '1',
+        ...$(el.node).css(['display', 'visibility', 'opacity']),
+      }),
     };
   }
   render();
@@ -188,14 +205,18 @@ function createPreferencePage(options = {}) {
       if (control === 'switch') state.legacyAuto = true;
     }
     if (control === state.resetModelAfter) state.model = false;
+    state.onClick?.(control);
     render();
   }
+  let href = JIMENG_GENERATE_URL;
   const page = {
+    async goto(url) { href = url; },
     async evaluate(expression) {
       return Function('document', 'window', 'HTMLElement', 'HTMLButtonElement', 'location', `return ${expression}`)(
-        document, window, HTMLElement, HTMLButtonElement, { href: 'https://jimeng.jianying.com/ai-tool/generate' },
+        document, window, HTMLElement, HTMLButtonElement, { href },
       );
     },
+    async evaluateOnce(expression) { return this.evaluate(expression); }, // This fixture has no bridge replay path.
     async click(selector) {
       clickTarget(document.querySelector(selector));
     },
@@ -1755,8 +1776,194 @@ describe('jimeng-agent/agent-dom — submit ACK runtime & safety', () => {
   });
 });
 
+const CREDIT_WORKSPACE = '11718040705548';
+const CREDIT_ASSET_ID = 'b7e4f19a2c0d5e68';
+const CREDIT_WORKSPACE_URL = buildWorkspaceUrl(CREDIT_WORKSPACE);
+
+function creditCard(count = 1, total = '90', attrs = '') {
+  return `<section class="group-Abc123"><div class="header-Abc123">将生成以下视频（<span>${count}</span>）</div>
+    <p>本次消耗 0 积分</p><div role="button" data-control="credit" ${attrs}><span>${total} 全部生成</span></div></section>`;
+}
+
+function chatTurn(id, reply, marker = `资产编号：${id}`) {
+  return `<div data-generated-record-key="record-${id}" class="record-Qwerty"><div class="agentic-record-content-K4ET6s">
+    <div class="user-message-TbhCkq"><div class="bubble-KT43nF"><span>生成视频\n\n${marker}\n\n---\n\n用户提示词</span></div></div>
+    <div class="operations-rE6f8Z user-message-operation-Ab12Cd"><button>修改提示词</button></div>
+    <div class="last-assistant-output-Q3v4hK"><p>收到</p>${reply}</div>
+  </div></div>`;
+}
+
+async function createCreditPage(reply, { other = '', afterClick = reply } = {}) {
+  const chatHtml = (body) => `<div class="record-list-Abc123">${chatTurn(CREDIT_ASSET_ID, body)}${other}</div>`;
+  const result = createPreferencePage({
+    collapseInnerText: true,
+    chatHtml: chatHtml(reply),
+    onClick: (control) => { if (control === 'credit') result.state.chatHtml = chatHtml(afterClick); },
+  });
+  await result.page.goto(CREDIT_WORKSPACE_URL);
+  return result;
+}
+
+describe('jimeng-agent — credit confirmation', () => {
+  it.each([
+    ['within budget', creditCard(), 100, 'queued', 90, true, 1],
+    ['equal to budget', creditCard(), 90, 'queued', 90, true, 1],
+    ['two matching labels share a button', creditCard().replace('</span></div>', '</span><span>90 全部生成</span></div>'), 90, 'queued', 90, true, 1],
+    ['over budget', creditCard(), 89, 'over_budget', 90, false, 1],
+    ['no budget', creditCard(), null, 'card_pending', 90, false, 1],
+    ['two videos', creditCard(2), 90, 'card_mismatch', 90, false, 2],
+    ['two buttons', `${creditCard()}<button>90 全部生成</button>`, 90, 'card_mismatch', null, false, 2],
+    ['unsafe integer total', creditCard(1, '9007199254740992'), 90, 'card_mismatch', null, false, 2],
+    ['already queueing', '<p>排队加速中</p>', 0, 'queued', null, false, 0],
+    ['already submitted with a stale card', `<p>已提交 ✅</p>${creditCard()}`, 90, 'queued', 90, false, 0],
+    ['title but no button', '<div>将生成以下视频（1）</div>', 90, 'unknown', null, false, 120],
+    ['hidden button and queue status', `<div style="display:none">已提交 ✅${creditCard()}</div>`, 90, 'unknown', null, false, 120],
+    ['disabled or loading button', creditCard(1, '90', 'aria-busy="true" class="submit-loading-AbCd12"'), 90, 'card_pending', 90, false, 120],
+  ])('reports the matching record when %s', async (_label, reply, maxCredits, generation, credits, cardClicked, seconds) => {
+    // A different asset has its own live card; the matching turn alone determines the result.
+    const { page, clicks } = await createCreditPage(reply, {
+      other: chatTurn('1111111111111111', creditCard()), afterClick: '<p>排队中</p>',
+    });
+    const start = Date.now();
+    expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits }, CREDIT_WORKSPACE_URL)).toEqual({
+      generation, credits, cardClicked, maxCredits,
+    });
+    expect(Date.now() - start).toBe(seconds * 1000);
+    expect(clicks).toEqual(cardClicked ? ['credit'] : []);
+  });
+
+  it.each([
+    ['marker only in assistant content', chatTurn('other', `<p>\n资产编号：${CREDIT_ASSET_ID}\n</p>${creditCard()}`, '没有资产编号')],
+    ['nested record', chatTurn(CREDIT_ASSET_ID, `${creditCard()}${chatTurn('other', '')}`)],
+    ['duplicate record', chatTurn(CREDIT_ASSET_ID, creditCard()).repeat(2)],
+    ['card text only in the user content', chatTurn(CREDIT_ASSET_ID, '', `资产编号：${CREDIT_ASSET_ID}\n\n${creditCard()}`)],
+  ])('does not click with %s', async (_label, html) => {
+    // A click requires both one unambiguous record and evidence outside its user content.
+    const { page, state, render, clicks } = await createCreditPage('');
+    state.chatHtml = html;
+    render();
+    const row = await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 90 }, CREDIT_WORKSPACE_URL);
+    expect(row.generation).toBe('unknown');
+    expect(clicks).toEqual([]);
+  });
+
+  it('waits for the same price on consecutive polls before clicking', async () => {
+    const { page, state, render, clicks } = await createCreditPage(creditCard(1, '88'), { afterClick: '<p>已提交 ✅</p>' });
+    const sleep = page.sleep;
+    const start = Date.now();
+    let waits = 0;
+    page.sleep = async (seconds) => {
+      // The first ready price is replaced before the next poll. Only the third
+      // poll may click, once the replacement price has persisted for a second.
+      expect(clicks).toEqual([]);
+      await sleep(seconds);
+      if (++waits === 1) {
+        state.chatHtml = chatTurn(CREDIT_ASSET_ID, creditCard(1, '89'));
+        render();
+      }
+    };
+    expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 90 }, CREDIT_WORKSPACE_URL)).toEqual({
+      generation: 'queued', credits: 89, cardClicked: true, maxCredits: 90,
+    });
+    expect(Date.now() - start).toBe(2_000);
+    expect(clicks).toEqual(['credit']);
+  });
+
+  it('waits while the record is hidden or shows only a title, then observes the queue', async () => {
+    const title = '<div>将生成以下视频（1）</div>';
+    const { page, state, render, clicks } = await createCreditPage(title);
+    state.chatHtml = `<div style="visibility:hidden">${chatTurn(CREDIT_ASSET_ID, creditCard())}</div>`;
+    render();
+    const sleep = page.sleep;
+    let waits = 0;
+    page.sleep = async (seconds) => {
+      await sleep(seconds);
+      state.chatHtml = chatTurn(CREDIT_ASSET_ID, ++waits < 4 ? title : `${title}<p>已提交 ✅</p>`);
+      render();
+    };
+    expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 90 }, CREDIT_WORKSPACE_URL)).toEqual({
+      generation: 'queued', credits: null, cardClicked: false, maxCredits: 90,
+    });
+    expect(waits).toBe(4);
+    expect(clicks).toEqual([]);
+  });
+
+  it('does not bind a quote of the target asset id in another prompt', async () => {
+    const { page, state, render, clicks } = await createCreditPage('');
+    state.chatHtml = chatTurn(`1111111111111111\n---\n资产编号：${CREDIT_ASSET_ID}`, creditCard());
+    render();
+    const row = await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 90 }, CREDIT_WORKSPACE_URL);
+    expect(row.generation).toBe('unknown');
+    expect(clicks).toEqual([]);
+  });
+
+  it('never repeats an unverified click or uses another turn to verify it', async () => {
+    // The target card remains clickable after dispatch, but only a later turn has 已提交.
+    const { page, clicks } = await createCreditPage(creditCard(), {
+      other: chatTurn('1111111111111111', '<p>已提交 ✅</p>'),
+    });
+    const evaluateOnce = page.evaluateOnce.bind(page);
+    page.evaluateOnce = vi.fn(async (expr) => {
+      await evaluateOnce(expr);
+      throw new Error('bridge lost the reply after dispatch');
+    });
+    const start = Date.now();
+    expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 90 }, CREDIT_WORKSPACE_URL)).toEqual({
+      generation: 'click_unverified', credits: 90, cardClicked: true, maxCredits: 90,
+    });
+    expect(clicks).toEqual(['credit']);
+    expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
+    expect(Date.now() - start).toBe(91_000); // One stabilizing poll, then the 90-second verification window.
+  });
+
+  it('revalidates the total if the DOM changes just before the click', async () => {
+    const { page, state, render, clicks } = await createCreditPage(creditCard());
+    const oldEvaluateOnce = page.evaluateOnce.bind(page);
+    page.evaluateOnce = (expr) => {
+      state.chatHtml = chatTurn(CREDIT_ASSET_ID, creditCard(1, '89'));
+      render();
+      return oldEvaluateOnce(expr);
+    };
+    expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 90 }, CREDIT_WORKSPACE_URL)).toEqual({
+      generation: 'card_pending', credits: 89, cardClicked: false, maxCredits: 90,
+    });
+    expect(clicks).toEqual([]);
+  });
+
+  it('leaves the card pending if the bridge cannot guarantee a non-replayed click', async () => {
+    const { page, clicks } = await createCreditPage(creditCard());
+    delete page.evaluateOnce;
+    expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 90 }, CREDIT_WORKSPACE_URL)).toEqual({
+      generation: 'card_pending', credits: 90, cardClicked: false, maxCredits: 90,
+    });
+    expect(clicks).toEqual([]);
+  });
+
+  it.each([
+    [creditCard(), 'queued', 90, true],
+    ['<p>已提交 ✅</p>', 'queued', null, false],
+    ['', 'unknown', null, false],
+  ])('confirm returns a CLI row for an existing turn without using the composer', async (reply, generation, credits, clicked) => {
+    const { page, clicks } = await createCreditPage(reply, { afterClick: '<p>已提交 ✅</p>' });
+    const args = { workspace: CREDIT_WORKSPACE, 'asset-id': CREDIT_ASSET_ID, 'max-credits': '90' };
+    expect(await confirmCommand.func(page, args)).toEqual([{
+      workspace: CREDIT_WORKSPACE, 'workspace-url': CREDIT_WORKSPACE_URL, 'asset-id': CREDIT_ASSET_ID,
+      generation, credits, 'card-clicked': clicked, 'max-credits': 90,
+    }]);
+    expect(clicks).toEqual(clicked ? ['credit'] : []);
+  });
+
+  it('confirm rejects missing budget and invalid asset ids before navigation', async () => {
+    const page = { goto: vi.fn() };
+    const args = { workspace: CREDIT_WORKSPACE, 'asset-id': CREDIT_ASSET_ID };
+    await expect(confirmCommand.func(page, args)).rejects.toThrow(/--max-credits/);
+    await expect(confirmCommand.func(page, { ...args, 'asset-id': 'invalid', 'max-credits': 90 })).rejects.toThrow(/--asset-id/);
+    expect(page.goto).not.toHaveBeenCalled();
+  });
+});
+
 describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration', () => {
-  const ASSET_ID = 'b7e4f19a2c0d5e68';
+  const ASSET_ID = CREDIT_ASSET_ID;
 
   function createOrchestrationPageMock({
     networkEntries = [],
@@ -1765,6 +1972,7 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
     tabLocation = (url) => url,
     uploadSnapshot = null,
     pickerReferences = null,
+    generationPage = null,
   } = {}) {
     let uploadCount = 0;
     let uploadPoll = 0;
@@ -1814,19 +2022,21 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
         }
         return networkEntries;
       }),
+      evaluateOnce: vi.fn(async (expr) => generationPage?.evaluateOnce(expr)),
       evaluate: vi.fn(async (expr) => {
         if (pickerReferences && expr.includes('const referenceLists')) {
           return pickerOpen ? pickerReferences(uploadCount) : [];
         }
         if (uploadSnapshot && expr.includes('const stripCandidates')) {
-          const { cards, alerts = [] } = uploadSnapshot(uploadCount, ++uploadPoll);
+          const { cards, alerts = [], groupStyle } = uploadSnapshot(uploadCount, ++uploadPoll);
           referenceCount = cards.filter((card) => !card.hasUploadSlot).length;
-          return { ok: true, strips: [{ descendants: cards }], alerts };
+          return { ok: true, editorFound: true, strips: [{ descendants: cards, groupStyle }], alerts };
         }
         if (uploadSnapshot && expr.includes('const preferred = inputs.filter')) {
           return { ok: true, selector: '#reference-upload' };
         }
         if (uploadSnapshot && expr.includes('const registry = Object.create(null)')) return [];
+        if (expr.startsWith('(function inspectRecord(')) return generationPage?.evaluate(expr);
         // The workspace probe runs on the leased page; the media-decode probe
         // happens later, just before uploads, when visibility can have changed.
         if (expr === 'document.visibilityState') {
@@ -1880,7 +2090,7 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
         }
         // Dock reference snapshot
         if (expr.includes('stripCandidates') || expr.includes('reference-group')) {
-          return { ok: true, strips: [], alerts: [] };
+          return { ok: true, editorFound: true, strips: [], alerts: [] };
         }
         // Submit button marking
         if (expr.includes('submit-button')) {
@@ -1952,7 +2162,12 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
       threadId: '',
       conversationId: '',
       submitRequestCount: 0,
+      generation: 'not_submitted',
+      credits: null,
+      cardClicked: false,
+      maxCredits: null,
     });
+    expect(page.evaluate.mock.calls.some(([expr]) => expr.startsWith('(function inspectRecord('))).toBe(false);
     expect(page.clicks.some((c) => c.includes('submit'))).toBe(false);
     expect(page.selectTab).not.toHaveBeenCalled(); // Already visible: leave tab selection alone.
   });
@@ -1979,6 +2194,19 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
     }, assets);
     return { prepared, assets };
   }
+
+  it.each([
+    ['a preview inside a slot', [{ ...imageUploadCards(1)[0], hasUploadSlot: true }], undefined],
+    ['hidden cards in a collapsed dock', imageUploadCards(1, { emptyLast: true }), '--reference-count: 3'],
+  ])('stops before uploading with %s left over after cleanup', async (_label, cards, groupStyle) => {
+    // An equal card/slot count used to pass; recreate the stale dock after cleanup, including after refresh.
+    const page = createOrchestrationPageMock({
+      uploadSnapshot: (_count, poll) => (poll % 3 === 0 ? { cards, groupStyle } : { cards: [] }),
+    });
+    const { prepared } = prepareImageSequence(page);
+    await expect(prepared).rejects.toThrow(/leftover reference media; stopped before uploading/);
+    expect(page.setFileInput).not.toHaveBeenCalled();
+  });
 
   it('prepares four images when the third card briefly becomes an empty slot after stability', async () => {
     // Replay the slot observed immediately after the original settling wait.
@@ -2063,9 +2291,11 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
     expect(navigations).toBe(2);
   });
 
-  it('runs --submit 1 with valid ACK and returns confirmed diagnostics', async () => {
+  it('runs credit confirmation only after the original send receives an ACK', async () => {
+    const chat = await createCreditPage(creditCard(), { afterClick: '<span>已提交 ✅</span>' });
     const page = createOrchestrationPageMock({
       networkEntries: [SUCCESS_ENTRY],
+      generationPage: chat.page,
     });
 
     const result = await prepareJimengAgentAsk(page, {
@@ -2073,7 +2303,8 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
       assetId: ASSET_ID,
       agentPrompt: `prompt text 资产编号：${ASSET_ID}`,
       submit: true,
-      retry: 0,
+      retry: 1,
+      maxCredits: 90,
     }, []);
 
     expect(result).toMatchObject({
@@ -2084,7 +2315,17 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
       threadId: '7488349283742819842',
       conversationId: '7488349283742819840',
       submitRequestCount: 1,
+      generation: 'queued',
+      credits: 90,
+      cardClicked: true,
+      maxCredits: 90,
     });
+    expect(page.submitAttempts).toBe(1);
+    expect(chat.clicks).toEqual(['credit']);
+    expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
+    const firstCardProbe = page.evaluate.mock.calls.findIndex(([expr]) => expr.startsWith('(function inspectRecord('));
+    expect(page.evaluate.mock.invocationCallOrder[firstCardProbe])
+      .toBeGreaterThan(page.readNetworkCapture.mock.invocationCallOrder.at(-1));
   });
 
   it('stops immediately when submit is unconfirmed even if retry budget > 0, warning against duplicate submission', async () => {

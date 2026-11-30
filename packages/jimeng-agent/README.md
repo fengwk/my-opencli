@@ -377,7 +377,7 @@ OPENCLI_BROWSER_COMMAND_TIMEOUT=300 opencli jimeng-agent video \
   --submit 0
 
 # Formal submit after the same checkpoint passes
-OPENCLI_BROWSER_COMMAND_TIMEOUT=300 opencli jimeng-agent video \
+OPENCLI_BROWSER_COMMAND_TIMEOUT=360 opencli jimeng-agent video \
   --workspace <workspace-id> \
   --image ./人物.png \
   --video ./动作.mp4 \
@@ -385,8 +385,9 @@ OPENCLI_BROWSER_COMMAND_TIMEOUT=300 opencli jimeng-agent video \
   --duration 5 \
   --ratio 16:9 \
   --model-version seedance2.0 \
+  --asset-id b7e4f19a2c0d5e68 \
+  --max-credits 90 \
   --submit 1
-# Result includes auto-generated `asset-id` (16-char hex). Use it with status --search-key.
 ```
 
 Reference flags are repeatable. Labels are assigned independently by media kind
@@ -405,7 +406,9 @@ generations and picks whichever the live page exposes:
 Only the site's own fallback input is used — nothing is uploaded outside the
 visible UI, and no file chooser is intercepted at the browser-protocol level.
 The reference card remove control is likewise resolved through both contracts
-(`[data-reference-remove-button="true"]` or `.remove-button-*`).
+(`[data-reference-remove-button="true"]` or `.remove-button-*`). If earlier
+reference media cannot be cleared and verified, the adapter stops before the
+first upload. Empty upload slots are allowed.
 
 ### Window and tab visibility
 
@@ -423,8 +426,11 @@ uploads also need Chrome to decode local media metadata in a visible document.
 The default remains `--window foreground`. An explicit `--window background`
 still controls the window preference; it does not waive the tab visibility check.
 
-Each `video` run auto-generates a 16-char hex `asset-id`, embeds `资产编号：<id>` into
-the agent prompt, and returns it in the CLI result for later `status --search-key`.
+`video` generates a 16-character hexadecimal `asset-id` unless you supply a
+unique `--asset-id <16 hex>` for the new submission. The supplied ID is
+lowercased. `video` embeds `资产编号：<id>` in the prompt and returns the ID for
+`confirm` or `status --search-key`. Supply an ID in advance if you need to
+look up the submission even when `video` cannot return a result.
 
 ## Two-phase gates
 
@@ -496,6 +502,46 @@ Failure phase: `checkpoint`. This gate does **not** reopen or re-check the Auto 
   `conversation-id`, and `submit-request-count`.
 - Successful prepare results include `checkpoint-ok: true`, `submitted: false`, and `confirmation: 'none'`.
 - Confirmed submit results include `checkpoint-ok: true`, `submitted: true`, `confirmation: 'ack_confirmed'`, `thread-id`, and `conversation-id`.
+
+## Credit confirmation
+
+With `video --submit 1`, a confirmed submit ACK means the conversation accepted
+the request, not necessarily that video generation has been queued. `video`
+polls once a second for up to 120 seconds for the generation record whose user
+message carries this `asset-id`. Set `--max-credits <integer >= 0>` to allow one
+click on that record's `全部生成` button, only when a single-video card shows the
+same integer total within budget on two consecutive polls. It checks the total
+again before clicking, then waits up to 90 seconds for a queue signal. Without
+the flag, `video` never clicks a card.
+The budget applies only to confirmation cards; it does not limit tasks that
+Jimeng starts without a card.
+
+To confirm an existing turn without sending another message:
+
+```bash
+OPENCLI_BROWSER_COMMAND_TIMEOUT=300 opencli jimeng-agent confirm \
+  --workspace <workspace-id> \
+  --asset-id b7e4f19a2c0d5e68 \
+  --max-credits 90
+```
+
+Set the OpenCLI timeout as in the examples so it does not interrupt these waits.
+Jimeng virtualizes old records; if the requested record is not rendered,
+`confirm` returns `unknown` rather than clicking another record.
+
+Both commands return `credits` (observed card total or `null`), `card-clicked`
+(boolean; at most one click), `max-credits` (the supplied budget or `null`),
+and `generation`:
+
+| `generation` | Meaning |
+|---|---|
+| `not_submitted` | `video --submit 0`; no generation request was sent. |
+| `queued` | The matching reply shows submission or a queue indicator. |
+| `card_pending` | A single-video card is visible, but was not clicked (no budget, disabled button, or no non-replaying browser operation). |
+| `over_budget` | The visible total exceeds `--max-credits`. |
+| `card_mismatch` | The card does not unambiguously offer one video at an integer total. |
+| `click_unverified` | A click was attempted, but submission or queueing could not be verified. Inspect Jimeng before retrying; do not resubmit. |
+| `unknown` | No card or queue signal could be safely attributed to this turn within the wait. |
 
 ## Status / download
 
