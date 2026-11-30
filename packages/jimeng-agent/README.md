@@ -521,15 +521,18 @@ opencli jimeng-agent status \
   --op ~/Downloads/jimeng-agent
 ```
 
-Returned fields include `status` (`ready` / `generating` / `cancelled` / `not_found` / `failed` / `unknown`), `data-id`, `task-type`, `path`, `collected`, `collected-from`, `download-bytes`, `download-note`, `download-error`, and `download-warning`.
+Returned fields include `status` (`ready` / `generating` / `cancelled` / `not_found` / `failed` / `unknown`), `data-id`, `task-type`, `path`, `collected`, `collected-from`, `download-bytes`, `download-note`, `download-variant`, `download-error`, and `download-warning`.
 
 Download strategy (`--download 1`) mirrors `chatgpt-agent` file collection:
 
-1. Prefer the official card **下载** button via `waitForDownload` (full quality; typically ~9MB+)
+1. Hover the matched card and prefer the **下载** button in its top action group
+   via `waitForDownload` (full quality; typically ~9MB+). Success reports
+   `download-variant: official-button`.
 2. Remap Windows Chrome paths (`C:\...` → `/mnt/c/...` on WSL)
 3. Copy into managed `--op` and rewrite `path` (`collected=true`, `collected-from=<chrome path>`)
 4. Fall back only to a search-API media URL whose business/asset identity
-   uniquely matches the selected DOM row; otherwise fail closed
+   uniquely matches the selected DOM row. Success reports
+   `download-variant: api-media-url`; failed or skipped downloads omit the field.
 
 ## Media preflight
 

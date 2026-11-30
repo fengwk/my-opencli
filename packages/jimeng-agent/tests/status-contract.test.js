@@ -1,6 +1,8 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
-import { describe, expect, it, vi } from 'vitest';
+import { load } from 'cheerio';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ArgumentError } from '@jackwener/opencli/errors';
 import { Strategy } from '@jackwener/opencli/registry';
 
@@ -109,7 +111,7 @@ function createSettlePage(states) {
   };
 }
 
-function createStatusOrchestrationPage({ settleState, networkEntries }) {
+function createStatusOrchestrationPage({ settleState, networkEntries, evaluate }) {
   const page = {
     goto: vi.fn(async () => {}),
     sleep: vi.fn(async (seconds) => {
@@ -137,11 +139,158 @@ function createStatusOrchestrationPage({ settleState, networkEntries }) {
       }
       if (expression.includes('const markedScope')) return settleState;
       if (expression.includes("const labels = ['关闭'")) return false;
+      if (evaluate) return evaluate(expression);
       throw new Error(`Unexpected evaluate expression: ${expression.slice(0, 120)}`);
     }),
   };
   return page;
 }
+
+const exactMediaUrl = 'https://media.example/exact-record.mp4';
+
+function createDownloadPage({ op, officialControl, hasExactMedia = true }) {
+  const text = 'asset-key 已完成';
+  const $ = load(`
+    <div data-id="exact-record" data-opencli-jimeng-record="jm-1">
+      ${text}
+      <div class="slot-card-container-fixture">
+        <div class="video-card-container-fixture"><video id="hover-hit"></video></div>
+        <div class="button-group-bottom-fixture"><button>下载</button></div>
+      </div>
+    </div>
+  `);
+  const card = $('.slot-card-container-fixture');
+  const hoverHit = $('#hover-hit');
+  const hoverEvents = new Map([[card[0], new Set()], [hoverHit[0], new Set()]]);
+  const mouseTypes = ['mouseenter', 'mouseover', 'mousemove'];
+  const elements = new WeakMap();
+  const wrap = (node) => {
+    if (!node || node.type === 'root') return null;
+    if (!elements.has(node)) elements.set(node, new HTMLElement(node));
+    return elements.get(node);
+  };
+  class HTMLElement {
+    constructor(node) { this.node = node; }
+    get parentElement() { return wrap(this.node.parent); }
+    get textContent() { return $(this.node).text(); }
+    getAttribute(name) { return $(this.node).attr(name) ?? null; }
+    setAttribute(name, value) { $(this.node).attr(name, value); }
+    matches(selector) { return $(this.node).is(selector); }
+    contains(el) { return el.node === this.node || $.contains(this.node, el.node); }
+    querySelectorAll(selector) { return $(this.node).find(selector).toArray().map(wrap); }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    scrollIntoView() {}
+    getBoundingClientRect() { return { left: 10, top: 20, width: 300, height: 180 }; }
+    dispatchEvent(event) {
+      if (event.bubbles) hoverEvents.get(this.node)?.add(event.type);
+    }
+  }
+  const document = {
+    querySelectorAll: (selector) => $(selector).toArray().map(wrap),
+    elementFromPoint: (x, y) => x === 256 && y === 52 ? wrap(hoverHit[0]) : null,
+  };
+  const window = { getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };
+  const page = createStatusOrchestrationPage({
+    settleState: { scopeReady: true, inputValue: 'asset-key', skeletonVisible: false, texts: [text] },
+    networkEntries: [{
+      url: 'https://jimeng.jianying.com/mweb/search/v1/search',
+      responseBody: { data: { item_list: [
+        { item_id: 'other-record', prompt: 'asset-key', video_url: 'https://media.example/other-record.mp4' },
+        { item_id: 'exact-record', prompt: 'asset-key', video_url: hasExactMedia ? exactMediaUrl : '' },
+      ] } },
+    }],
+    evaluate(expression) {
+      if (expression.includes('container.scrollTop = 0')) return true;
+      if (expression.includes('const items = roots.map')) {
+        return { ok: true, items: [{ seq: 1, dataIdAttr: 'exact-record', taskType: 'video', text }] };
+      }
+      return Function('document', 'window', 'HTMLElement', 'MouseEvent', `return ${expression}`)(
+        document, window, HTMLElement, Event,
+      );
+    },
+  });
+  const sleep = page.sleep.getMockImplementation();
+  page.sleep.mockImplementation(async (seconds) => {
+    await sleep(seconds);
+    // Model an async toolbar render: CDP movement alone cannot reveal it.
+    if (officialControl && !$('#official').length && [...hoverEvents.values()]
+      .every((events) => mouseTypes.every((type) => events.has(type)))) {
+      card.append(`<div class="button-group-top-fixture"><button>分享</button>${officialControl}</div>`);
+    }
+  });
+  let completeDownload;
+  page.waitForDownload = vi.fn(() => new Promise((resolve) => { completeDownload = resolve; }));
+  page.click.mockImplementation(async (selector) => {
+    const marked = $(selector);
+    if (marked.length === 1 && marked.is('#official')) {
+      const filename = join(op, 'jimeng-browser.mp4');
+      writeFileSync(filename, 'official-file');
+      utimesSync(filename, new Date(), new Date());
+      completeDownload?.({ downloaded: true, filename });
+    } else {
+      completeDownload?.({ downloaded: false, error: 'wrong control' });
+    }
+    return { matches_n: marked.length };
+  });
+  return page;
+}
+
+describe('jimeng-agent/status download routes', () => {
+  let op;
+  let fetchMock;
+  const runStatus = (page) => statusCommand.func(page, {
+    workspace: '1', 'search-key': 'asset-key', download: 1, op,
+  });
+
+  beforeEach(() => {
+    op = mkdtempSync(join(process.cwd(), '.status-download-'));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-08-13T00:00:00Z'));
+    fetchMock = vi.fn(async () => new Response('api-file', { headers: { 'content-type': 'video/mp4' } }));
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    rmSync(op, { recursive: true, force: true });
+  });
+
+  // The competing bottom-group download and exact API URL must not win over the revealed top control.
+  it.each([
+    ['SVG', '<div class="action-button-fixture"><div id="official" class="operation-button-fixture"><svg><path d="M12 2a1 1 0 0 1 1 1v10.312"/></svg></div></div>'],
+    ['ARIA', '<button id="official" aria-label="Download video"></button>'],
+    ['text', '<button id="official"><span>下载</span></button>'],
+  ])('downloads once through the top %s control revealed by page-context hover', async (_kind, officialControl) => {
+    const page = createDownloadPage({ op, officialControl });
+    const [row] = await runStatus(page);
+    expect(page.cdp).toHaveBeenCalledWith('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 256, y: 52 });
+    expect(page.click).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^\[data-opencli-jimeng-download=/));
+    expect(page.waitForDownload).toHaveBeenCalledExactlyOnceWith('jimeng-', 30_000);
+    expect(row).toMatchObject({
+      downloaded: true, collected: true, 'download-variant': 'official-button', 'download-note': 'official-download-button',
+    });
+    expect(readFileSync(row.path, 'utf8')).toBe('official-file');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  // A permanently absent top control may fall back only to the selected record's captured media.
+  it.each([true, false])('handles a missing top download control (exact media present: %s)', async (hasExactMedia) => {
+    const page = createDownloadPage({ op, hasExactMedia });
+    const [row] = await runStatus(page);
+    expect(page.click).not.toHaveBeenCalled();
+    expect(page.waitForDownload).not.toHaveBeenCalled();
+    if (hasExactMedia) {
+      expect(fetchMock).toHaveBeenCalledExactlyOnceWith(exactMediaUrl);
+      expect(row).toMatchObject({ downloaded: true, 'download-variant': 'api-media-url', 'download-note': 'api-media-url-fallback' });
+      expect(readFileSync(row.path, 'utf8')).toBe('api-file');
+    } else {
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(row).toMatchObject({ downloaded: false, path: '', 'download-error': 'download-button-not-found' });
+      expect(row).not.toHaveProperty('download-variant');
+    }
+  });
+});
 
 describe('jimeng-agent/status-contract', () => {
   it('normalizes search args with download defaulting to false', () => {

@@ -48,6 +48,7 @@ describe('jimeng-agent/status command registration', () => {
       'task-type',
       'download-bytes',
       'download-note',
+      'download-variant',
       'download-error',
       'download-warning',
       'download-skipped',
