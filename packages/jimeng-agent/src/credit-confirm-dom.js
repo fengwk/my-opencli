@@ -1,8 +1,12 @@
 const OBSERVE_SECONDS = 120;
 const VERIFY_SECONDS = 90;
 
-export function generationResult(generation, maxCredits = null, credits = null, cardClicked = false) {
-  return { generation, credits, cardClicked, maxCredits };
+// generationDetail explains an `unknown` result (why no card or queue signal
+// was observed) so a live failure can be diagnosed from the CLI row alone.
+export function generationResult(generation, maxCredits = null, credits = null, cardClicked = false, detail = null) {
+  const result = { generation, credits, cardClicked, maxCredits };
+  if (generation === 'unknown') result.generationDetail = detail ?? 'no-observation';
+  return result;
 }
 
 // Runs in the page. A paid click rechecks the record, target and stable total
@@ -13,8 +17,8 @@ function inspectRecord(workspaceUrl, assetId, maxCredits, stableCredits) {
   const expected = new URL(workspaceUrl);
   if (current.origin !== expected.origin || current.pathname !== expected.pathname
     || current.searchParams.get('workspace') !== expected.searchParams.get('workspace')
-    || current.searchParams.get('type') !== expected.searchParams.get('type')
-    || document.visibilityState !== 'visible') return waiting;
+    || current.searchParams.get('type') !== expected.searchParams.get('type')) return { ...waiting, reason: 'wrong-page' };
+  if (document.visibilityState !== 'visible') return { ...waiting, reason: 'page-hidden' };
 
   const recordSelector = '[data-generated-record-key]';
   const innermost = (elements) => elements.filter((el) => !elements.some((other) => el !== other && el.contains(other)));
@@ -33,24 +37,32 @@ function inspectRecord(workspaceUrl, assetId, maxCredits, stableCredits) {
       .map((line) => /^资产编号[:：]\s*([a-f0-9]{16})$/i.exec(line.trim())).find(Boolean)?.[1];
     if (id?.toLowerCase() === assetId) matches.push({ record, userRoot: roots[0] });
   }
-  if (matches.length !== 1) return waiting;
+  if (matches.length !== 1) return { ...waiting, reason: matches.length ? 'ambiguous-record' : 'no-record' };
   const { record, userRoot } = matches[0];
-  if (record.querySelector(recordSelector)) return waiting;
+  if (record.querySelector(recordSelector)) return { ...waiting, reason: 'nested-record' };
 
-  const hiddenCache = new Map();
-  const hidden = (el) => {
+  // display:none and opacity:0 hide every descendant. visibility is inherited
+  // but a descendant may override it: Jimeng's confirm button computes to
+  // visibility:hidden while its visible content layer paints the label. So
+  // only an element's own computed visibility counts.
+  const suppressedCache = new Map();
+  const suppressed = (el) => {
     if (!el) return false;
-    if (!hiddenCache.has(el)) {
+    if (!suppressedCache.has(el)) {
       const style = window.getComputedStyle(el);
-      hiddenCache.set(el, style.display === 'none' || style.visibility === 'hidden'
-        || style.visibility === 'collapse' || style.opacity === '0' || hidden(el.parentElement));
+      suppressedCache.set(el, style.display === 'none' || style.opacity === '0' || suppressed(el.parentElement));
     }
-    return hiddenCache.get(el);
+    return suppressedCache.get(el);
   };
   const visibleCache = new Map();
   const visible = (el) => {
     if (!visibleCache.has(el)) {
-      const rect = hidden(el) ? null : el.getBoundingClientRect();
+      let shown = !suppressed(el);
+      if (shown) {
+        const { visibility } = window.getComputedStyle(el);
+        shown = visibility !== 'hidden' && visibility !== 'collapse';
+      }
+      const rect = shown ? el.getBoundingClientRect() : null;
       visibleCache.set(el, !!rect && rect.width > 0 && rect.height > 0);
     }
     return visibleCache.get(el);
@@ -59,12 +71,15 @@ function inspectRecord(workspaceUrl, assetId, maxCredits, stableCredits) {
   const elements = [...record.querySelectorAll('*')].filter((el) => inScope(el) && visible(el));
   const textCache = new Map();
   const visibleText = (el) => {
-    if (el === userRoot || !visible(el)) return '';
+    if (el === userRoot || suppressed(el)) return '';
     if (!textCache.has(el)) {
       // Exclude the prompt and hidden descendants even when inspecting a
-      // wrapper that contains them.
+      // wrapper that contains them. A visibility:hidden element hides only its
+      // own text nodes; descendants may override it and stay visible.
+      const { visibility } = window.getComputedStyle(el);
+      const ownText = visibility !== 'hidden' && visibility !== 'collapse';
       textCache.set(el, Array.from(el.childNodes, (node) => (
-        node.nodeType === 1 ? visibleText(node) : node.nodeType === 3 ? node.textContent : ''
+        node.nodeType === 1 ? visibleText(node) : node.nodeType === 3 && ownText ? node.textContent : ''
       )).join(''));
     }
     return textCache.get(el);
@@ -88,7 +103,7 @@ function inspectRecord(workspaceUrl, assetId, maxCredits, stableCredits) {
   const total = entry?.totals.size === 1 ? entry.totals.values().next().value : null;
   const credits = Number.isSafeInteger(total) ? total : null;
   if (isQueued) return { generation: 'queued', credits };
-  if (!buttons.size) return waiting;
+  if (!buttons.size) return { ...waiting, reason: 'no-card' };
 
   const titlePattern = /^将生成以下视频\s*\(\s*(\d+)\s*\)$/;
   const titles = innermost(elements.filter((el) => titlePattern.test(cleanText(el))));
@@ -106,12 +121,40 @@ function inspectRecord(workspaceUrl, assetId, maxCredits, stableCredits) {
     }
     return false;
   };
-  const ready = visible(button) && typeof button.click === 'function' && !entry.labels.some(blocked);
+  // The control itself may compute to visibility:hidden; its visible label is
+  // the evidence that the user can see and press it.
+  const ready = entry.labels.some(visible) && typeof button.click === 'function' && !entry.labels.some(blocked);
   if (ready && credits === stableCredits) {
     button.click();
     return { generation: 'ready', credits, clicked: true };
   }
   return { generation: ready ? 'ready' : 'card_pending', credits };
+}
+
+// After a reload Jimeng may show a cached first-viewport snapshot without the
+// newest records (live, 2026-12-01) and offers a "回到底部" control that jumps to
+// the latest turn. Prefer that control; otherwise alternate scrolling the
+// record list to its top and bottom so either edge can trigger loading.
+export const NUDGE_EVERY_POLLS = 3;
+export function recordListNudgeExpression(toTop) {
+  return `(() => {
+    const jump = [...document.querySelectorAll('button, [role="button"], div, span')]
+      .filter((el) => (el.textContent || '').replace(/\\s+/g, '') === '回到底部')
+      .find((el) => ![...el.children].some((child) => (child.textContent || '').replace(/\\s+/g, '') === '回到底部'));
+    if (jump && typeof jump.click === 'function') {
+      (jump.closest('button, [role="button"]') || jump).click();
+      return 'jump';
+    }
+    const record = document.querySelector('[data-generated-record-key]');
+    let list = document.querySelector('[data-generated-record-first-viewport]');
+    for (let node = record && record.parentElement; !list && node; node = node.parentElement) {
+      const style = window.getComputedStyle(node);
+      if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight) list = node;
+    }
+    if (!list) return false;
+    list.scrollTop = ${toTop ? '0' : 'list.scrollHeight'};
+    return true;
+  })()`;
 }
 
 export async function observeGeneration(page, { assetId, maxCredits = null }, workspaceUrl, targetId) {
@@ -123,9 +166,11 @@ export async function observeGeneration(page, { assetId, maxCredits = null }, wo
     // OpenCLI retries evaluate() on navigation errors. Never use it to click.
     return stableCredits === null ? page.evaluate(expression) : page.evaluateOnce(expression);
   };
+  let nudges = 0;
   const poll = async (seconds, done) => {
     const deadline = Date.now() + seconds * 1000;
     let state = null;
+    let missing = 0;
     for (let attempt = 0; attempt <= seconds && Date.now() <= deadline; attempt += 1) {
       let observed;
       try { observed = await probe(); } catch { observed = { generation: 'waiting' }; }
@@ -133,14 +178,20 @@ export async function observeGeneration(page, { assetId, maxCredits = null }, wo
       state = observed;
       if (state === null || done(state)) break;
       if (attempt === seconds || Date.now() + 1000 > deadline) break;
+      missing = state?.reason === 'no-record' ? missing + 1 : 0;
+      if (missing > 0 && missing % NUDGE_EVERY_POLLS === 0) {
+        nudges += 1;
+        await page.evaluate(recordListNudgeExpression(nudges % 2 === 1)).catch(() => null);
+      }
       try { await page.sleep(1); } catch { break; }
     }
     return state;
   };
   const publicResult = (state) => {
     const generation = state?.generation;
+    const detail = state === null ? 'tab-switched' : state?.reason ?? null;
     return generationResult(generation === 'ready' ? 'card_pending'
-      : !generation || generation === 'waiting' ? 'unknown' : generation, maxCredits, state?.credits);
+      : !generation || generation === 'waiting' ? 'unknown' : generation, maxCredits, state?.credits, false, detail);
   };
 
   let previous = null;

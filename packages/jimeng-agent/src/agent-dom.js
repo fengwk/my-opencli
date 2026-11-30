@@ -844,12 +844,20 @@ export async function openWorkspace(page, workspaceUrl) {
 
 const FRESH_DOCUMENT_SECONDS = 30;
 const FRESH_DOCUMENT_POLL_SECONDS = 0.5;
+// Browser Bridge rejects Page.reload over CDP (not in its allowlist), and its
+// navigate command returns early when the tab already shows the URL. Reload
+// from the page, deferred so this evaluate returns before the old context is
+// destroyed.
+export const SCHEDULED_RELOAD_EXPRESSION = '(setTimeout(() => location.reload(), 0), true)';
 
 async function waitForFreshWorkspaceDocument(page, marker) {
   const expression = `({ sameDocument: ${marker} === true, readyState: document.readyState })`;
   const deadline = Date.now() + FRESH_DOCUMENT_SECONDS * 1000;
   const maxPolls = Math.ceil(FRESH_DOCUMENT_SECONDS / FRESH_DOCUMENT_POLL_SECONDS);
   let expired = false;
+  // A heavy page may stay 'interactive' for long; a new document is what
+  // matters here, and later steps wait for their own controls.
+  let freshInteractive = false;
   let timer;
   const poll = async () => {
     let reloadRequested = false;
@@ -859,12 +867,15 @@ async function waitForFreshWorkspaceDocument(page, marker) {
     for (let attempt = 0; attempt < maxPolls && !expired && Date.now() <= deadline; attempt += 1) {
       const state = await page.evaluate(expression).catch(() => null);
       if (expired) break;
-      if (state?.sameDocument === false && state.readyState === 'complete') return true;
+      if (state?.sameDocument === false) {
+        if (state.readyState === 'complete') return true;
+        if (state.readyState === 'interactive') freshInteractive = true;
+      }
       if (state?.sameDocument === true && !reloadRequested) {
         reloadRequested = true;
+        const evaluateOnce = typeof page.evaluateOnce === 'function' ? page.evaluateOnce : page.evaluate;
         try {
-          if (typeof page.cdp === 'function') await page.cdp('Page.reload', {});
-          else await page.evaluateOnce?.('location.reload()');
+          await evaluateOnce.call(page, SCHEDULED_RELOAD_EXPRESSION);
         } catch {
           // Navigation may destroy the execution context before the reply.
           // Only a subsequent document probe can confirm the reload.
@@ -872,14 +883,14 @@ async function waitForFreshWorkspaceDocument(page, marker) {
       }
       if (!expired) await page.sleep(FRESH_DOCUMENT_POLL_SECONDS);
     }
-    return false;
+    return freshInteractive;
   };
   // The bridge's own command timeout can exceed the navigation budget.
   try {
     const timeout = new Promise((resolve) => {
       timer = setTimeout(() => {
         expired = true;
-        resolve(false);
+        resolve(freshInteractive);
       }, FRESH_DOCUMENT_SECONDS * 1000);
     });
     if (await Promise.race([timeout, poll()])) return;

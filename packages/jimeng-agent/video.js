@@ -119,6 +119,7 @@ export const videoCommand = cli({
     'conversationId',
     'submitRequestCount',
     'generation',
+    'generationDetail',
     'credits',
     'cardClicked',
     'maxCredits',

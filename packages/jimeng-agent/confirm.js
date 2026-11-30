@@ -21,7 +21,7 @@ export const confirmCommand = cli({
     { name: 'asset-id', valueRequired: true, required: true, help: 'Asset id returned by jimeng-agent video' },
     { name: 'max-credits', valueRequired: true, required: true, help: 'Maximum credits for confirmation (integer >= 0)' },
   ],
-  columns: cliColumns(['workspace', 'workspaceUrl', 'assetId', 'generation', 'credits', 'cardClicked', 'maxCredits']),
+  columns: cliColumns(['workspace', 'workspaceUrl', 'assetId', 'generation', 'generationDetail', 'credits', 'cardClicked', 'maxCredits']),
   validateArgs: (kwargs) => { normalizeConfirmArgs(fromCliArgs(kwargs)); },
   func: async (page, kwargs) => {
     const args = normalizeConfirmArgs(fromCliArgs(kwargs));

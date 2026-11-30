@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 
 import { confirmCommand } from '../confirm.js';
-import { observeGeneration } from '../src/credit-confirm-dom.js';
+import { observeGeneration, recordListNudgeExpression } from '../src/credit-confirm-dom.js';
 import {
   JIMENG_GENERATE_URL,
   assertSubmitCapabilities,
@@ -26,6 +26,7 @@ import {
   mentionTextMatchesVariant,
   normalizePromptValidationLines,
   openWorkspace,
+  SCHEDULED_RELOAD_EXPRESSION,
   prepareJimengAgentAsk,
   probeJimengAgentSurface,
   resolveMentionDebugOptions,
@@ -183,10 +184,15 @@ function createPreferencePage(options = {}) {
     };
     window = {
       innerHeight: 1000,
-      getComputedStyle: (el) => ({
-        display: 'block', visibility: 'visible', opacity: '1',
-        ...$(el.node).css(['display', 'visibility', 'opacity']),
-      }),
+      getComputedStyle: (el) => {
+        const own = $(el.node).css(['display', 'visibility', 'opacity']);
+        // visibility is inherited unless a descendant sets its own value.
+        let { visibility } = own;
+        for (let node = el.node.parent; !visibility && node?.type === 'tag'; node = node.parent) {
+          visibility = $(node).css('visibility');
+        }
+        return { display: 'block', opacity: '1', ...own, visibility: visibility || 'visible' };
+      },
     };
   }
   render();
@@ -1829,9 +1835,52 @@ describe('jimeng-agent — credit confirmation', () => {
     const start = Date.now();
     expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits }, CREDIT_WORKSPACE_URL)).toEqual({
       generation, credits, cardClicked, maxCredits,
+      // Neither case renders a visible confirm control in the matching record.
+      ...(generation === 'unknown' ? { generationDetail: 'no-card' } : {}),
     });
     expect(Date.now() - start).toBe(seconds * 1000);
     expect(clicks).toEqual(cardClicked ? ['credit'] : []);
+  });
+
+  // Live Jimeng card (2026-12-01): the button computes to visibility:hidden and
+  // its content layer paints the credits and label; the user sees and can press it.
+  it('clicks the live card whose button is visibility:hidden behind a visible content layer', async () => {
+    const liveCard = `<div class="form-Ab12Cd"><div class="groups-Ab12Cd"><div class="group-Ab12Cd">
+      <div class="header-R6SIDK">将生成以下视频（1）</div></div></div>
+      <div class="actions-Ab12Cd">
+        <button class="lv-btn lv-btn-secondary action-button-_wTDQc" style="visibility:hidden"><span class="content-nGDqzJ" style="visibility:visible">取消</span></button>
+        <button class="lv-btn lv-btn-primary action-button-_wTDQc" data-control="credit" style="visibility:hidden"><span class="content-nGDqzJ" style="visibility:visible"><span class="credit-price-display-cAQlkg credit-hkoxx4"><svg></svg><span class="actual-credits-dVXVG2">54</span></span><span class="label-Za8CRn">全部生成</span></span></button>
+      </div></div>`;
+    const { page, clicks } = await createCreditPage(liveCard, { afterClick: '<p>已提交 ✅</p>' });
+    expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 54 }, CREDIT_WORKSPACE_URL)).toEqual({
+      generation: 'queued', credits: 54, cardClicked: true, maxCredits: 54,
+    });
+    expect(clicks).toEqual(['credit']);
+  });
+
+  // Live (2026-12-01): after a reload the list showed a cached snapshot of
+  // older records; the newest record loaded only after the list scrolled.
+  it('nudges the record list until a late record appears after a reload', async () => {
+    const { page, state, render, clicks } = await createCreditPage(creditCard(1, '54'), { afterClick: '<p>已提交 ✅</p>' });
+    state.chatHtml = `<div class="record-list-Abc123">${chatTurn('1111111111111111', '<p>已提交 ✅</p>')}</div>`;
+    render();
+    const evaluate = page.evaluate.bind(page);
+    const nudges = [];
+    page.evaluate = async (expression) => {
+      const toTop = expression === recordListNudgeExpression(true);
+      if (!toTop && expression !== recordListNudgeExpression(false)) return evaluate(expression);
+      nudges.push(toTop ? 'top' : 'bottom');
+      if (nudges.length === 2) {
+        state.chatHtml = `<div class="record-list-Abc123">${chatTurn(CREDIT_ASSET_ID, creditCard(1, '54'))}</div>`;
+        render();
+      }
+      return true;
+    };
+    expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 54 }, CREDIT_WORKSPACE_URL)).toEqual({
+      generation: 'queued', credits: 54, cardClicked: true, maxCredits: 54,
+    });
+    expect(nudges).toEqual(['top', 'bottom']);
+    expect(clicks).toEqual(['credit']);
   });
 
   it.each([
@@ -1942,15 +1991,16 @@ describe('jimeng-agent — credit confirmation', () => {
   });
 
   it.each([
-    [creditCard(), 'queued', 90, true],
-    ['<p>已提交 ✅</p>', 'queued', null, false],
-    ['', 'unknown', null, false],
-  ])('confirm returns a CLI row for an existing turn without using the composer', async (reply, generation, credits, clicked) => {
+    [creditCard(), 'queued', 90, true, undefined],
+    ['<p>已提交 ✅</p>', 'queued', null, false, undefined],
+    ['', 'unknown', null, false, 'no-card'],
+  ])('confirm returns a CLI row for an existing turn without using the composer', async (reply, generation, credits, clicked, detail) => {
     const { page, clicks } = await createCreditPage(reply, { afterClick: '<p>已提交 ✅</p>' });
     const args = { workspace: CREDIT_WORKSPACE, 'asset-id': CREDIT_ASSET_ID, 'max-credits': '90' };
     expect(await confirmCommand.func(page, args)).toEqual([{
       workspace: CREDIT_WORKSPACE, 'workspace-url': CREDIT_WORKSPACE_URL, 'asset-id': CREDIT_ASSET_ID,
       generation, credits, 'card-clicked': clicked, 'max-credits': 90,
+      ...(detail ? { 'generation-detail': detail } : {}),
     }]);
     expect(clicks).toEqual(clicked ? ['credit'] : []);
   });
@@ -2586,22 +2636,32 @@ describe('jimeng-agent/agent-dom — workspace navigation', () => {
   it.each([true, false])('accepts a fresh goto without forcing reload (existing page: %s)', async (hasPage) => {
     const { page, attempts, sleeps } = navigationPage([], { hasPage });
     page.cdp = vi.fn();
+    page.evaluateOnce = vi.fn();
     page.getActivePage = () => 'leased-generate';
     await expect(openWorkspace(page, WORKSPACE_URL)).resolves.toBe('leased-generate');
     expect(attempts).toEqual([WORKSPACE_URL]);
     expect(page.cdp).not.toHaveBeenCalled();
+    expect(page.evaluateOnce).not.toHaveBeenCalled();
     expect(sleeps).toEqual([]);
   });
 
+  // Browser Bridge returns early from navigate when the tab already shows the
+  // URL and rejects Page.reload over CDP, so the reload runs inside the page.
   // A same-document goto is not enough; even a new window must finish loading.
-  it.each(['cdp', 'evaluateOnce'])('forces a same-document goto to reload via %s', async (method) => {
+  it.each(['evaluateOnce', 'evaluate'])('forces a same-document goto to reload via %s', async (method) => {
     const { page, attempts, sleeps, document, reload } = navigationPage([], { reloadsOnGoto: false });
     page.getActivePage = () => 'leased-generate';
-    page.evaluateOnce = vi.fn(async () => {
+    page.cdp = vi.fn(async () => { throw new Error('CDP method not permitted: Page.reload'); });
+    const evaluate = page.evaluate;
+    const reloads = [];
+    const scheduleReload = async (expression) => {
+      if (expression !== SCHEDULED_RELOAD_EXPRESSION) return evaluate(expression);
+      reloads.push(expression);
       reload('loading');
-      throw new Error('Execution context was destroyed by navigation');
-    });
-    if (method === 'cdp') page.cdp = vi.fn(async () => reload('loading'));
+      return true;
+    };
+    if (method === 'evaluateOnce') page.evaluateOnce = vi.fn(scheduleReload);
+    else page.evaluate = scheduleReload;
     const sleep = page.sleep;
     page.sleep = async (seconds) => {
       await sleep(seconds);
@@ -2611,18 +2671,23 @@ describe('jimeng-agent/agent-dom — workspace navigation', () => {
     await expect(openWorkspace(page, WORKSPACE_URL)).resolves.toBe('leased-generate');
     expect(attempts).toEqual([WORKSPACE_URL]);
     expect(sleeps).toEqual([0.5, 0.5]);
-    if (method === 'cdp') {
-      expect(page.cdp).toHaveBeenCalledExactlyOnceWith('Page.reload', {});
-      expect(page.evaluateOnce).not.toHaveBeenCalled();
-    } else {
-      expect(page.evaluateOnce).toHaveBeenCalledExactlyOnceWith('location.reload()');
-    }
+    expect(reloads).toEqual([SCHEDULED_RELOAD_EXPRESSION]);
+    expect(page.cdp).not.toHaveBeenCalled();
+  });
+
+  it('accepts a fresh document that is still interactive when the wait ends', async () => {
+    const { page, sleeps, reload } = navigationPage([], { reloadsOnGoto: false });
+    page.getActivePage = () => 'leased-generate';
+    page.evaluateOnce = vi.fn(async () => { reload('interactive'); return true; });
+    await expect(openWorkspace(page, WORKSPACE_URL)).resolves.toBe('leased-generate');
+    expect(page.evaluateOnce).toHaveBeenCalledExactlyOnceWith(SCHEDULED_RELOAD_EXPRESSION);
+    expect(sleeps.length).toBe(60);
   });
 
   // A reload response alone is not evidence that the old composer went away.
   it('fails within the wait budget when the reload leaves the original document', async () => {
     const { page } = navigationPage([], { reloadsOnGoto: false });
-    page.cdp = vi.fn(async () => ({}));
+    page.evaluateOnce = vi.fn(async () => true);
     page.sleep = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
     vi.useFakeTimers();
     try {
@@ -2633,7 +2698,7 @@ describe('jimeng-agent/agent-dom — workspace navigation', () => {
       });
       await vi.advanceTimersByTimeAsync(30_000);
       await result;
-      expect(page.cdp).toHaveBeenCalledExactlyOnceWith('Page.reload', {});
+      expect(page.evaluateOnce).toHaveBeenCalledExactlyOnceWith(SCHEDULED_RELOAD_EXPRESSION);
     } finally {
       vi.useRealTimers();
     }
