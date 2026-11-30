@@ -10,6 +10,7 @@ const ROUTE_MS = 20_000;
 const CONFIRM_MS = 24_000;
 const LIVE_CONFIRM_MS = 8_000;
 const REPLY_MS = 300_000;
+const REPLY_RECHECK_MS = 30_000;
 const POLL_MS = 8000;
 const UI_SETTLE_MS = 3000;
 const UI_POLL_MS = 350;
@@ -157,7 +158,7 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
     const thumbnails = all(row, 'a[data-qa="message_file_image_thumbnail"][data-file-id]');
     const ids = [...new Set(thumbnails.map(a => a.getAttribute('data-file-id')).filter(id => /^F[A-Z0-9]+$/.test(id)))];
     if (!ids.length) continue;
-    if (action === 'thread') return { state: 'images', replyTs: ts, botUserId: author, ids };
+    if (action === 'thread' || action === 'refresh-thread') return { state: 'images', replyTs: ts, botUserId: author, ids };
     if (ts !== replyTs || !ids.includes(fileId)) return { state: 'pending' };
     if (action === 'locate-file') {
       const thumbnail = thumbnails.find(a => a.getAttribute('data-file-id') === fileId && visible(a));
@@ -175,12 +176,13 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
     if (links.length !== 1) return { state: 'no-download' };
     return { state: 'download-ready', url: links[0].href };
   }
+  if (action === 'refresh-thread' && Date.now() < stop) return reload();
   return { state: 'matched' };
 }
 
 async function inspect(page, args) {
   const js = `(${slackUi})(${JSON.stringify(args)})`;
-  return ['open', 'reload', 'locate-file', 'refresh-confirm'].includes(args.action) ? page.evaluateOnce(js) : page.evaluate(js);
+  return ['open', 'reload', 'locate-file', 'refresh-confirm', 'refresh-thread'].includes(args.action) ? page.evaluateOnce(js) : page.evaluate(js);
 }
 
 function verify(state) {
@@ -203,45 +205,54 @@ async function goto(page, url) {
   await activateOwnTab(page);
 }
 
-async function uiContext(page, deadline, predicate, selector) {
-  const settle = Date.now() + UI_SETTLE_MS;
+async function uiContext(page, deadline, predicate, { selector, teamId, channelId } = {}) {
+  // This is the DOM readiness budget, not the browser's navigation budget.
+  const started = Date.now();
+  const stop = Math.min(deadline, started + ROUTE_MS);
+  const settle = started + UI_SETTLE_MS;
   let activated = false;
-  const result = await until(deadline, 350, async () => {
+  const result = await until(stop, UI_POLL_MS, async () => {
     const state = await inspect(page, { action: 'context', selector });
     if (state?.state === 'context' && predicate(state)) return state;
-    if (!activated && Date.now() >= settle && Date.now() < deadline) {
+    if (!activated && Date.now() >= settle && Date.now() < stop) {
       // The Slack landing route can redirect after goto; another run may have taken the foreground.
       activated = true;
       await activateOwnTab(page);
     }
     return null;
   });
-  if (!result) {
-    const state = await inspect(page, { action: 'context' });
-    if (state?.state !== 'context') throw new AuthRequiredError('app.slack.com', 'Open Slack and sign in inside the Chrome profile used by Hub.');
-    throw new CommandExecutionError('Could not verify the Bot DM in Slack. Open the DM in this profile and use its exact name or Slack app URL.');
-  }
-  return result;
+  if (result) return result;
+  const timeout = () => new TimeoutError('Opening the Slack Bot DM', Math.ceil((Date.now() - started) / 1000), 'Slack did not finish opening the DM within the command deadline.');
+  if (Date.now() >= deadline) throw timeout();
+  const state = await inspect(page, { action: 'context', selector });
+  if (Date.now() >= deadline) throw timeout();
+  if (state?.state !== 'context') throw new AuthRequiredError('app.slack.com', 'Open Slack and sign in inside the Chrome profile used by Hub.');
+  if (predicate(state)) return state; // Slack can finish just after the readiness window.
+  let hint = 'Open the DM in this profile and use its exact name or Slack app URL.';
+  if (teamId && state.teamId !== teamId) hint = 'Slack opened a different workspace than the requested DM.';
+  else if (channelId && state.channelId !== channelId) hint = 'Slack did not stay on the requested conversation.';
+  else if (channelId && (!state.appTab || !state.botName)) hint = 'The requested conversation loaded, but Slack did not show the Bot header and app controls.';
+  throw new CommandExecutionError('Could not verify the Bot DM in Slack.', hint);
 }
 
 export async function openBotDm(page, selector, deadline) {
   const route = slackUrl(selector);
   const dm = route?.origin === APP && route.pathname.match(DM_PATH);
   if (route && !dm) throw new ArgumentError('--bot must be a Slack app DM URL or a Bot name visible in the sidebar.');
-  const stop = Math.min(deadline, Date.now() + ROUTE_MS);
   if (dm) {
     const [, teamId, channelId] = dm;
     await goto(page, dmUrl(teamId, channelId));
-    return uiContext(page, stop, s => s.teamId === teamId && s.channelId === channelId && s.appTab && s.botName);
+    return uiContext(page, deadline, s => s.teamId === teamId && s.channelId === channelId && s.appTab && s.botName, { teamId, channelId });
   }
   await goto(page, `${APP}/client`);
   const exact = selector.trim().replace(/^@/, '').toLowerCase();
-  const source = await uiContext(page, stop,
-    s => (s.appTab && s.botName.toLowerCase() === exact && /^D[A-Z0-9]+$/.test(s.channelId)) || s.matches.length, selector);
+  const source = await uiContext(page, deadline,
+    s => (s.appTab && s.botName.toLowerCase() === exact && /^D[A-Z0-9]+$/.test(s.channelId)) || s.matches.length, { selector });
   if (source.matches.length > 1) throw new ArgumentError('Multiple Slack DMs matched --bot. Pass the exact Slack app DM URL.');
   const channelId = source.matches[0] ?? source.channelId;
   if (source.channelId !== channelId) await goto(page, dmUrl(source.teamId, channelId));
-  return uiContext(page, stop, s => s.teamId === source.teamId && s.channelId === channelId && s.appTab && s.botName.toLowerCase() === exact);
+  return uiContext(page, deadline, s => s.teamId === source.teamId && s.channelId === channelId && s.appTab && s.botName.toLowerCase() === exact,
+    { teamId: source.teamId, channelId });
 }
 
 export function conversationUrl(target) {
@@ -287,12 +298,12 @@ export async function confirmBrowserSend(page, target, requestId, deadline) {
 }
 
 export async function openLinkedDm(page, reference, deadline) {
-  const stop = Math.min(deadline, Date.now() + ROUTE_MS);
   // Open the DM before its Thread, even when the link was already a canonical Thread URL.
   // A hidden tab landing directly on the Thread can stay on an unrendered message list.
   const url = reference.teamId ? dmUrl(reference.teamId, reference.channelId) : reference.url;
   await goto(page, url);
-  return uiContext(page, stop, s => s.channelId === reference.channelId && (!reference.teamId || s.teamId === reference.teamId) && s.appTab && s.botName);
+  return uiContext(page, deadline, s => s.channelId === reference.channelId && (!reference.teamId || s.teamId === reference.teamId) && s.appTab && s.botName,
+    { teamId: reference.teamId, channelId: reference.channelId });
 }
 
 export async function waitForReply(page, target, messageTs, deadline) {
@@ -306,6 +317,9 @@ export async function waitForReply(page, target, messageTs, deadline) {
   let openedDocument;
   let oldDocument;
   let matched = false;
+  let verifiedThread = false;
+  let recheckedReply = false;
+  const recheckAt = stop - Math.min(REPLY_RECHECK_MS, Math.floor((stop - started) / 4));
   let activatedStalledTab = false;
   let settleUntil = started + UI_SETTLE_MS;
 
@@ -315,6 +329,22 @@ export async function waitForReply(page, target, messageTs, deadline) {
     if (Date.now() >= stop) break;
     if (state?.state === 'images') return state;
     matched = state?.state === 'matched';
+    verifiedThread ||= matched;
+    if (matched && !recheckedReply && Date.now() >= recheckAt) {
+      // A mounted Thread can stop receiving new replies. Re-read the verified route once before giving up.
+      recheckedReply = true;
+      await activateOwnTab(page);
+      if (Date.now() >= stop) break;
+      const result = await inspect(page, { ...args, action: 'refresh-thread' });
+      verify(result);
+      if (Date.now() >= stop) break;
+      if (result?.state === 'images') return result;
+      if (result?.state === 'reloading') {
+        oldDocument = result.documentOrigin;
+        settleUntil = Date.now() + UI_SETTLE_MS;
+        continue;
+      }
+    }
     if (state?.state === 'route' && !navigated && !reloaded) {
       // A workspace permalink redirect (or a fresh send) can leave us on the plain DM.
       navigated = true;
@@ -351,7 +381,7 @@ export async function waitForReply(page, target, messageTs, deadline) {
     if (now < stop) await delay(Math.min(interval, stop - now));
   }
   throw new TimeoutError('Waiting for the first Slack image reply', Math.ceil((Date.now() - started) / 1000),
-    matched ? 'The original Thread loaded, but the Bot has not posted an image reply yet.' : 'Slack did not display the verified original Thread.');
+    verifiedThread ? 'Slack did not show an image in the verified original Thread before the deadline.' : 'Slack did not display the verified original Thread.');
 }
 
 export async function downloadReplyFile(page, target, messageTs, replyTs, fileId, deadline) {

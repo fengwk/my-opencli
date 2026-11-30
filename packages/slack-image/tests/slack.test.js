@@ -149,22 +149,42 @@ describe('browser-only Slack thread', () => {
     expect(page.goto.mock.calls).toEqual([[dm], [canonical]]);
   });
 
-  // A proven root with no reply stays on the normal 8s cadence, with the 300s cap.
-  it('waits without reloading a fresh Thread whose Bot has not replied', async () => {
+  // Keep the polling cadence and overall cap; a valid root is not proof that the page is receiving updates.
+  it('rechecks a verified but empty Thread once and still times out after 300s', async () => {
     vi.useFakeTimers();
-    const { page } = browser(header + mainPrompt + freshNoReply);
+    const { page, click, reload } = browser(header + mainPrompt + freshNoReply);
     const times = [];
     const evaluate = page.evaluate.getMockImplementation();
     const start = Date.now();
     page.evaluate.mockImplementation(js => { times.push(Date.now() - start); return evaluate(js); });
     const result = expect(waitForReply(page, target, root, start + 400_000)).rejects.toMatchObject({
-      message: expect.stringContaining('300s'), hint: expect.stringContaining('has not posted an image reply'),
+      message: expect.stringContaining('300s'), hint: expect.stringContaining('did not show an image in the verified original Thread'),
     });
     await vi.runAllTimersAsync();
     await result;
-    expect(times).toEqual(Array.from({ length: 38 }, (_, i) => i * 8000));
+    expect(times.filter(t => t < 272_000)).toEqual(Array.from({ length: 34 }, (_, i) => i * 8000));
+    expect(times.some(t => t > 272_000 && t < 300_000)).toBe(true);
     expect(page.goto).not.toHaveBeenCalled();
-    expect(page.evaluateOnce).not.toHaveBeenCalled();
+    expect(page.evaluateOnce).toHaveBeenCalledOnce();
+    expect(reload).toHaveBeenCalledExactlyOnceWith(canonical);
+    expect(click).not.toHaveBeenCalled();
+  });
+
+  // Model the production failure: Slack has a reply, but the matching panel is a stuck snapshot.
+  it('finds a Bot image already posted when the matched Thread updates only after a reload', async () => {
+    vi.useFakeTimers();
+    const { page, reload, setHtml, click } = browser(header + freshNoReply);
+    const start = Date.now();
+    reload.mockImplementationOnce(() => {
+      expect(Date.now() - start).toBeGreaterThan(131_000);
+      setHtml(header + thread());
+    });
+    const result = waitForReply(page, target, root, start + 420_000);
+    await vi.runAllTimersAsync();
+    await expect(result).resolves.toMatchObject({ replyTs, ids: ['F1', 'F2'] });
+    expect(Date.now() - start).toBeLessThan(300_000);
+    expect(reload).toHaveBeenCalledExactlyOnceWith(canonical);
+    expect(click).not.toHaveBeenCalled();
   });
 
   // A second job can take the foreground while Slack is still mounting the message list.
@@ -304,6 +324,36 @@ describe('browser-only Slack thread', () => {
     await expect(openBotDm(page, '@dot', deadline())).resolves.toMatchObject(target);
     expect(page.goto).toHaveBeenCalledExactlyOnceWith('https://app.slack.com/client');
     expect(page.selectTab).toHaveBeenCalledExactlyOnceWith('leased-dm');
+  });
+
+  // A Bridge navigation longer than the DOM budget must not skip verification of the correct DM.
+  it('waits for the exact DM to hydrate after a slow navigation', async () => {
+    vi.useFakeTimers();
+    const { page, setHtml } = browser('', dm);
+    const start = Date.now();
+    page.goto.mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 34_000));
+      setTimeout(() => setHtml(header), 750);
+    });
+    const result = expect(openBotDm(page, dm, start + 65_000)).resolves.toMatchObject(target);
+    await vi.runAllTimersAsync();
+    await result;
+    expect(page.goto).toHaveBeenCalledExactlyOnceWith(dm);
+    expect(page.evaluateOnce).not.toHaveBeenCalled();
+  });
+
+  // Correct account is not sufficient if Slack has redirected to an unrelated conversation.
+  it('reports a DM redirect without attempting to prepare or reload it', async () => {
+    vi.useFakeTimers();
+    const { page, location, reload } = browser(header, dm);
+    page.goto.mockImplementationOnce(async () => { location.href = dm.replace('DTEST', 'DOTHER'); });
+    const result = expect(openBotDm(page, dm, Date.now() + 65_000)).rejects.toMatchObject({
+      hint: 'Slack did not stay on the requested conversation.',
+    });
+    await vi.runAllTimersAsync();
+    await result;
+    expect(page.evaluateOnce).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
   });
 
   // Slack can redirect to the right DM but defer rendering it when another run takes focus.
