@@ -2,6 +2,11 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.82
+
+- `slack-image generate` now gives the original tab up to 30 seconds to confirm the send, then reloads it once if needed and checks for up to 30 more seconds. It does not open another tab or resend. The overall command and image-reply time limits are unchanged.
+- All six plugins are aligned at `0.1.82`; only `slack-image` behavior changed. Update the installed plugin on Hub and refresh the command catalog.
+
 ## v0.1.81
 
 - `slack-image generate` confirms Slack sends in the original tab. It checks for up to 15 seconds, reloads the verified DM once if needed, and checks for up to 15 more seconds. If it still cannot confirm the send, it reports an unknown result without opening another tab or resending the prompt.
