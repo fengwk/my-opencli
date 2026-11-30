@@ -148,14 +148,14 @@ function createStatusOrchestrationPage({ settleState, networkEntries, evaluate }
 
 const exactMediaUrl = 'https://media.example/exact-record.mp4';
 
-function createDownloadPage({ op, officialControl, hasExactMedia = true }) {
+function createDownloadPage({ op, officialControl, hasExactMedia = true, groupPosition = 'top' }) {
   const text = 'asset-key 已完成';
   const $ = load(`
     <div data-id="exact-record" data-opencli-jimeng-record="jm-1">
       ${text}
       <div class="slot-card-container-fixture">
         <div class="video-card-container-fixture"><video id="hover-hit"></video></div>
-        <div class="button-group-bottom-fixture"><button>下载</button></div>
+        <div class="button-group-bottom-fixture"><button>${officialControl && groupPosition === 'top' ? '下载' : '编辑'}</button></div>
       </div>
     </div>
   `);
@@ -215,7 +215,7 @@ function createDownloadPage({ op, officialControl, hasExactMedia = true }) {
     // Model an async toolbar render: CDP movement alone cannot reveal it.
     if (officialControl && !$('#official').length && [...hoverEvents.values()]
       .every((events) => mouseTypes.every((type) => events.has(type)))) {
-      card.append(`<div class="button-group-top-fixture"><button>分享</button>${officialControl}</div>`);
+      card.append(`<div class="button-group-${groupPosition}-fixture"><button>分享</button>${officialControl}</div>`);
     }
   });
   let completeDownload;
@@ -274,8 +274,18 @@ describe('jimeng-agent/status download routes', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  // A permanently absent top control may fall back only to the selected record's captured media.
-  it.each([true, false])('handles a missing top download control (exact media present: %s)', async (hasExactMedia) => {
+  // With no top group, the labeled control in the second group wins over earlier unlabeled buttons.
+  it('finds the official control in another action group when there is no top group', async () => {
+    const page = createDownloadPage({ op, groupPosition: 'side', officialControl: '<button id="official">下载</button>' });
+    const [row] = await runStatus(page);
+    expect(page.click).toHaveBeenCalledOnce();
+    expect(row).toMatchObject({ downloaded: true, 'download-variant': 'official-button' });
+    expect(readFileSync(row.path, 'utf8')).toBe('official-file');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  // With no qualifying control in any group, only the selected record's captured media is eligible.
+  it.each([true, false])('handles a missing official download control (exact media present: %s)', async (hasExactMedia) => {
     const page = createDownloadPage({ op, hasExactMedia });
     const [row] = await runStatus(page);
     expect(page.click).not.toHaveBeenCalled();

@@ -525,9 +525,10 @@ Returned fields include `status` (`ready` / `generating` / `cancelled` / `not_fo
 
 Download strategy (`--download 1`) mirrors `chatgpt-agent` file collection:
 
-1. Hover the matched card and prefer the **下载** button in its top action group
-   via `waitForDownload` (full quality; typically ~9MB+). Success reports
-   `download-variant: official-button`.
+1. Hover the matched card and look for the **下载** button in its top action group.
+   If there is no top group, look in the card's other action groups for a download
+   icon or label. Use `waitForDownload` (full quality; typically ~9MB+); success
+   reports `download-variant: official-button`.
 2. Remap Windows Chrome paths (`C:\...` → `/mnt/c/...` on WSL)
 3. Copy into managed `--op` and rewrite `path` (`collected=true`, `collected-from=<chrome path>`)
 4. Fall back only to a search-API media URL whose business/asset identity

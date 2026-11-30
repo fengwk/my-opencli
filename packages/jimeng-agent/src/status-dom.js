@@ -1187,18 +1187,20 @@ async function downloadViaOfficialButton(page, match, searchKey, outputDir, safe
   const marker = `jimeng-official-dl-${Date.now()}`;
   let marked = null;
   const markDeadline = Date.now() + 6_000;
-  while (Date.now() < markDeadline) {
-    // The overlay is installed lazily after the video card finishes loading.
-    // Re-hover only this exact card while waiting; all subsequent lookup stays
-    // rooted under the same unique locator.
-    if (located?.point && typeof page.cdp === 'function') {
-      await page.cdp('Input.dispatchMouseEvent', {
-        type: 'mouseMoved',
-        x: located.point.x,
-        y: located.point.y,
-      }).catch(() => null);
+  for (;;) {
+    // Give the lazy top group the existing hover budget before considering
+    // other groups. The final pass can fall back only if no top group exists.
+    const allowGroupFallback = Date.now() >= markDeadline;
+    if (!allowGroupFallback) {
+      if (located?.point && typeof page.cdp === 'function') {
+        await page.cdp('Input.dispatchMouseEvent', {
+          type: 'mouseMoved',
+          x: located.point.x,
+          y: located.point.y,
+        }).catch(() => null);
+      }
+      await page.sleep(0.5);
     }
-    await page.sleep(0.5);
 
     marked = await page.evaluate(`(() => {
       const visible = (el) => {
@@ -1252,7 +1254,10 @@ async function downloadViaOfficialButton(page, match, searchKey, outputDir, safe
         }
       }
 
-      const groups = [...card.querySelectorAll('[class*="button-group-"][class*="top"]')];
+      const topGroups = [...card.querySelectorAll('[class*="button-group-"][class*="top"]')];
+      const groups = topGroups.length === 0 && ${allowGroupFallback}
+        ? [...card.querySelectorAll('[class*="button-group-"]')]
+        : topGroups;
       const clickableAncestor = (el, group) => {
         for (let current = el; current && current !== group; current = current.parentElement) {
           if (
@@ -1287,7 +1292,7 @@ async function downloadViaOfficialButton(page, match, searchKey, outputDir, safe
       candidates[0].setAttribute('data-opencli-jimeng-download', ${JSON.stringify(marker)});
       return { ok: true };
     })()`);
-    if (marked?.ok || marked?.reason !== 'download-button-not-found') break;
+    if (marked?.ok || marked?.reason !== 'download-button-not-found' || allowGroupFallback) break;
   }
 
   if (!marked?.ok) {
