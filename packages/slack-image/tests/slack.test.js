@@ -257,11 +257,11 @@ describe('browser-only Slack thread', () => {
     vi.useFakeTimers();
     const { page, setHtml, reload } = browser(history(otherMessage), dm);
     const started = Date.now();
-    setTimeout(() => setHtml(history(otherMessage + ownMessage)), 14_000);
+    setTimeout(() => setHtml(history(otherMessage + ownMessage)), 29_000);
     const check = expect(confirmBrowserSend(page, target, 'my-id', started + 60_000)).resolves.toEqual({ messageTs: root, link });
     await vi.runAllTimersAsync();
     await check;
-    expect(Date.now() - started).toBe(14_000);
+    expect(Date.now() - started).toBe(29_000);
     expect(reload).not.toHaveBeenCalled();
     expect(page.evaluateOnce).not.toHaveBeenCalled();
     expect(Page).not.toHaveBeenCalled();
@@ -278,20 +278,20 @@ describe('browser-only Slack thread', () => {
     page.evaluate.mockImplementation(async js => js === 'document.visibilityState' ? 'hidden' : evaluate(js));
     page.getActivePage = () => 'leased-dm';
     page.selectTab = vi.fn();
-    reload.mockImplementationOnce(() => setTimeout(() => setHtml(rows), 12_000));
+    reload.mockImplementationOnce(() => setTimeout(() => setHtml(rows), 27_000));
     const started = Date.now();
-    const result = confirmBrowserSend(page, target, 'my-id', started + 60_000);
+    const result = confirmBrowserSend(page, target, 'my-id', started + 90_000);
     const check = confirmed ? expect(result).resolves.toEqual({ messageTs: root, link }) :
       expect(result).rejects.toMatchObject({ hint: 'The send result is unknown.' });
-    await vi.advanceTimersByTimeAsync(14_999);
+    await vi.advanceTimersByTimeAsync(29_999);
     expect(page.evaluateOnce).not.toHaveBeenCalled();
     await vi.runAllTimersAsync();
     await check;
     const elapsed = Date.now() - started;
     if (confirmed) {
-      expect(elapsed).toBeGreaterThanOrEqual(27_000);
-      expect(elapsed).toBeLessThanOrEqual(27_500);
-    } else expect(elapsed).toBe(30_000);
+      expect(elapsed).toBeGreaterThanOrEqual(57_000);
+      expect(elapsed).toBeLessThanOrEqual(57_500);
+    } else expect(elapsed).toBe(60_000);
     expect(page.evaluateOnce).toHaveBeenCalledOnce();
     expect(page.selectTab).toHaveBeenCalledExactlyOnceWith('leased-dm');
     expect(reload).toHaveBeenCalledExactlyOnceWith(dm);
@@ -302,7 +302,7 @@ describe('browser-only Slack thread', () => {
   });
 
   // Both windows are limited by the overall deadline; never reload after it expires.
-  it.each([14_000, 18_000])('respects the %ims overall deadline during send confirmation', async budget => {
+  it.each([29_000, 34_000])('respects the %ims overall deadline during send confirmation', async budget => {
     vi.useFakeTimers();
     const { page, reload } = browser(history(''), dm);
     const started = Date.now();
@@ -312,7 +312,7 @@ describe('browser-only Slack thread', () => {
     await vi.runAllTimersAsync();
     await check;
     expect(Date.now() - started).toBe(budget);
-    expect(reload).toHaveBeenCalledTimes(budget > 15_000 ? 1 : 0);
+    expect(reload).toHaveBeenCalledTimes(budget > 30_000 ? 1 : 0);
     expect(Page).not.toHaveBeenCalled();
   });
 
