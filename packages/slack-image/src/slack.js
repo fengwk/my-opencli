@@ -349,7 +349,8 @@ export async function waitForReply(page, target, messageTs, deadline) {
   const url = threadRoute(target, messageTs);
   const args = { expected: target, messageTs, url, stop };
   let navigated = false;
-  let tapped = false;
+  let attemptedInlineOpen = false;
+  let attemptedRouteOpen = false;
   let reloaded = false;
   let openedDocument;
   let oldDocument;
@@ -391,8 +392,12 @@ export async function waitForReply(page, target, messageTs, deadline) {
       }
     }
     const inline = state?.state === 'route' && !navigated && !reloaded;
-    if (!tapped && !reloaded && (inline || Date.now() >= settleUntil) && (state?.openable || (inline && state?.hoverable))) {
-      tapped = true;
+    const canOpen = inline ? !attemptedInlineOpen && (state.openable || state.hoverable) :
+      !attemptedRouteOpen && state?.openable && Date.now() >= settleUntil;
+    if (openedDocument === undefined && !reloaded && canOpen) {
+      // A miss before navigation must not rule out a button that only appears on the Thread route.
+      if (inline) attemptedInlineOpen = true;
+      else attemptedRouteOpen = true;
       await activateOwnTab(page);
       if (Date.now() >= stop) break;
       const result = await openThreadFromMessage(page, args, state.openable);

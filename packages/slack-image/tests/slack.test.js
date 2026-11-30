@@ -155,6 +155,26 @@ describe('browser-only Slack thread', () => {
     expect(reload).not.toHaveBeenCalled();
   });
 
+  // Missing the hover toolbar is not a click. A reply arriving during navigation exposes the real button.
+  it('clicks the original reply button after navigation if the hover attempt found no button', async () => {
+    vi.useFakeTimers();
+    const textOnly = mainPrompt.replace(/<div data-qa="reply_bar".*?<\/div>/, '<div data-qa="message-text">asset</div>');
+    const { page, location, setHtml, click, reload } = browser(header + textOnly, dm);
+    page.goto.mockImplementationOnce(async url => {
+      expect(click).not.toHaveBeenCalled();
+      location.href = url;
+      setHtml(header + mainPrompt + emptyPanel);
+    });
+    click.mockImplementationOnce(() => setHtml(header + thread()));
+    const result = expect(waitForReply(page, target, root, Date.now() + 20_000)).resolves.toMatchObject({ ids: ['F1', 'F2'] });
+    await vi.runAllTimersAsync();
+    await result;
+    expect(page.cdp).toHaveBeenCalledOnce();
+    expect(page.goto).toHaveBeenCalledExactlyOnceWith(canonical);
+    expect(click).toHaveBeenCalledExactlyOnceWith('reply_bar_count');
+    expect(reload).not.toHaveBeenCalled();
+  });
+
   // If clicking the original row does not switch the panel, navigate once before the bounded recovery.
   it('falls back to the canonical URL after one failed tap to the original message', async () => {
     vi.useFakeTimers();
