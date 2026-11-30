@@ -2,6 +2,11 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.84
+
+- `slack-image` can still open the original message's Thread if the reply button appears after the first hover and navigation fallback. A hover that does not find a button no longer counts as a click. The plugin still clicks the Thread button at most once and does not open more tabs or resend the prompt.
+- All six plugins are aligned at `0.1.84`; only `slack-image` behavior changes. Update the installed plugin on Hub and refresh the command catalog.
+
 ## v0.1.83
 
 - `slack-image generate` adds a searchable asset UUID above a separator, then opens the Thread from the matching message in the original tab. It checks the Thread panel even if the address bar stays on the DM. Navigation and at most one Thread refresh are fallbacks; the prompt is never resent.
