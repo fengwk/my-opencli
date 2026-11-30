@@ -842,13 +842,21 @@ export async function openWorkspace(page, workspaceUrl) {
   );
 }
 
+const FRESH_DOCUMENT_SECONDS = 30;
+const FRESH_DOCUMENT_POLL_SECONDS = 0.5;
+
 async function waitForFreshWorkspaceDocument(page, marker) {
   const expression = `({ sameDocument: ${marker} === true, readyState: document.readyState })`;
+  const deadline = Date.now() + FRESH_DOCUMENT_SECONDS * 1000;
+  const maxPolls = Math.ceil(FRESH_DOCUMENT_SECONDS / FRESH_DOCUMENT_POLL_SECONDS);
   let expired = false;
   let timer;
   const poll = async () => {
     let reloadRequested = false;
-    while (!expired) {
+    // Bound the loop by poll count and Date.now as well as the timer: a sleep
+    // that resolves immediately would otherwise spin in microtasks and starve
+    // the timer forever.
+    for (let attempt = 0; attempt < maxPolls && !expired && Date.now() <= deadline; attempt += 1) {
       const state = await page.evaluate(expression).catch(() => null);
       if (expired) break;
       if (state?.sameDocument === false && state.readyState === 'complete') return true;
@@ -862,7 +870,7 @@ async function waitForFreshWorkspaceDocument(page, marker) {
           // Only a subsequent document probe can confirm the reload.
         }
       }
-      if (!expired) await page.sleep(0.5);
+      if (!expired) await page.sleep(FRESH_DOCUMENT_POLL_SECONDS);
     }
     return false;
   };
@@ -872,7 +880,7 @@ async function waitForFreshWorkspaceDocument(page, marker) {
       timer = setTimeout(() => {
         expired = true;
         resolve(false);
-      }, 30_000);
+      }, FRESH_DOCUMENT_SECONDS * 1000);
     });
     if (await Promise.race([timeout, poll()])) return;
   } finally {

@@ -97,8 +97,10 @@ function inspectRecord(workspaceUrl, assetId, maxCredits, stableCredits) {
   }
   if (maxCredits === null) return { generation: 'card_pending', credits };
   if (!Number.isSafeInteger(maxCredits) || credits > maxCredits) return { generation: 'over_budget', credits };
+  // Only the control itself can be disabled or busy; layout wrappers up to the
+  // record may carry unrelated loading/disabled class tokens.
   const blocked = (el) => {
-    for (let node = el; node && record.contains(node); node = node.parentElement) {
+    for (let node = el; node && button.contains(node); node = node.parentElement) {
       if (node.matches(':disabled, [disabled], [aria-disabled="true"], [aria-busy="true"]')
         || [...node.classList].some((token) => /disabled|loading/i.test(token))) return true;
     }

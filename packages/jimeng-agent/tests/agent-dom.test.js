@@ -175,6 +175,7 @@ function createPreferencePage(options = {}) {
     document = {
       body: state.loading ? null : wrap($('body')[0]),
       visibilityState: 'visible',
+      readyState: 'complete',
       activeElement: null,
       querySelectorAll: (selector) => $(selector).toArray().map(wrap),
       querySelector: (selector) => $(selector).toArray().map(wrap)[0] || null,
@@ -210,7 +211,8 @@ function createPreferencePage(options = {}) {
   }
   let href = JIMENG_GENERATE_URL;
   const page = {
-    async goto(url) { href = url; },
+    // A navigation loads a fresh document: render() replaces window/document.
+    async goto(url) { href = url; render(); },
     async evaluate(expression) {
       return Function('document', 'window', 'HTMLElement', 'HTMLButtonElement', 'location', `return ${expression}`)(
         document, window, HTMLElement, HTMLButtonElement, { href },
