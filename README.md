@@ -2,6 +2,11 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.83
+
+- `slack-image generate` adds a searchable asset UUID above a separator, then opens the Thread from the matching message in the original tab. It checks the Thread panel even if the address bar stays on the DM. Navigation and at most one Thread refresh are fallbacks; the prompt is never resent.
+- All six plugins are aligned at `0.1.83`. This release retains the reviewed `jimeng-agent` behavior from `0.1.82`. Update the installed plugins on Hub and refresh the command catalog.
+
 ## v0.1.82
 
 - `slack-image generate` now gives the original tab up to 30 seconds to confirm the send, then reloads it once if needed and checks for up to 30 more seconds. It does not open another tab or resend. The overall command and image-reply time limits are unchanged.
