@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 
 import { confirmCommand } from '../confirm.js';
-import { observeGeneration, recordListNudgeExpression } from '../src/credit-confirm-dom.js';
+import { observeGeneration } from '../src/credit-confirm-dom.js';
 import {
   JIMENG_GENERATE_URL,
   assertSubmitCapabilities,
@@ -1858,28 +1858,26 @@ describe('jimeng-agent — credit confirmation', () => {
     expect(clicks).toEqual(['credit']);
   });
 
-  // Live (2026-12-01): after a reload the list showed a cached snapshot of
-  // older records; the newest record loaded only after the list scrolled.
-  it('nudges the record list until a late record appears after a reload', async () => {
+  // Live (2026-12-01): in a covered automation window requestAnimationFrame
+  // stalled and the virtual list mounted the newest record only after a
+  // screenshot forced a frame.
+  it('forces frames until a late record mounts', async () => {
     const { page, state, render, clicks } = await createCreditPage(creditCard(1, '54'), { afterClick: '<p>已提交 ✅</p>' });
-    state.chatHtml = `<div class="record-list-Abc123">${chatTurn('1111111111111111', '<p>已提交 ✅</p>')}</div>`;
+    state.chatHtml = chatTurn('1111111111111111', '<p>已提交 ✅</p>');
     render();
-    const evaluate = page.evaluate.bind(page);
-    const nudges = [];
-    page.evaluate = async (expression) => {
-      const toTop = expression === recordListNudgeExpression(true);
-      if (!toTop && expression !== recordListNudgeExpression(false)) return evaluate(expression);
-      nudges.push(toTop ? 'top' : 'bottom');
-      if (nudges.length === 2) {
-        state.chatHtml = `<div class="record-list-Abc123">${chatTurn(CREDIT_ASSET_ID, creditCard(1, '54'))}</div>`;
+    const frames = [];
+    page.screenshot = async (options) => {
+      frames.push(options);
+      if (frames.length === 2) {
+        state.chatHtml = chatTurn(CREDIT_ASSET_ID, creditCard(1, '54'));
         render();
       }
-      return true;
+      return '';
     };
     expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 54 }, CREDIT_WORKSPACE_URL)).toEqual({
       generation: 'queued', credits: 54, cardClicked: true, maxCredits: 54,
     });
-    expect(nudges).toEqual(['top', 'bottom']);
+    expect(frames.slice(0, 2)).toEqual([{ format: 'jpeg', quality: 1 }, { format: 'jpeg', quality: 1 }]);
     expect(clicks).toEqual(['credit']);
   });
 

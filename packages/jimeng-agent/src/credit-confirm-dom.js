@@ -131,30 +131,42 @@ function inspectRecord(workspaceUrl, assetId, maxCredits, stableCredits) {
   return { generation: ready ? 'ready' : 'card_pending', credits };
 }
 
-// After a reload Jimeng may show a cached first-viewport snapshot without the
-// newest records (live, 2026-12-01) and offers a "回到底部" control that jumps to
-// the latest turn. Prefer that control; otherwise alternate scrolling the
-// record list to its top and bottom so either edge can trigger loading.
-export const NUDGE_EVERY_POLLS = 3;
-export function recordListNudgeExpression(toTop) {
-  return `(() => {
-    const jump = [...document.querySelectorAll('button, [role="button"], div, span')]
-      .filter((el) => (el.textContent || '').replace(/\\s+/g, '') === '回到底部')
-      .find((el) => ![...el.children].some((child) => (child.textContent || '').replace(/\\s+/g, '') === '回到底部'));
-    if (jump && typeof jump.click === 'function') {
-      (jump.closest('button, [role="button"]') || jump).click();
-      return 'jump';
-    }
-    const record = document.querySelector('[data-generated-record-key]');
-    let list = document.querySelector('[data-generated-record-first-viewport]');
-    for (let node = record && record.parentElement; !list && node; node = node.parentElement) {
-      const style = window.getComputedStyle(node);
-      if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight) list = node;
-    }
-    if (!list) return false;
-    list.scrollTop = ${toTop ? '0' : 'list.scrollHeight'};
-    return true;
-  })()`;
+// Chrome stops producing frames for a covered automation window:
+// requestAnimationFrame stalls although visibilityState stays 'visible', and
+// Jimeng's virtual record list then never mounts the newest record. Live
+// (2026-12-01): after a reload only older records mounted for minutes; the
+// target appeared right after a screenshot. A screenshot forces a frame (the
+// canvas flow relies on the same workaround).
+const FRAME_EVERY_POLLS = 2;
+async function forceFrame(page) {
+  if (typeof page.screenshot !== 'function') return;
+  await page.screenshot({ format: 'jpeg', quality: 1 }).catch(() => null);
+}
+
+// Debug aid (OPENCLI_JIMENG_RECORD_VERBOSE=1): summarise the loaded records so
+// a live `no-record` can be traced to the list, the user root or the marker.
+function describeRecords() {
+  const recordSelector = '[data-generated-record-key]';
+  const raf = new Promise((resolve) => {
+    requestAnimationFrame(() => resolve('running'));
+    setTimeout(() => resolve('stalled'), 500);
+  });
+  const markers = (document.body.textContent.match(/资产编号[:：]\s*[a-f0-9]{16}/g) || []).slice(0, 12);
+  const records = [...document.querySelectorAll(recordSelector)].slice(0, 12).map((record) => {
+    const candidates = [...record.querySelectorAll('[class*="user-message-"]')].filter((el) => el.closest(recordSelector) === record);
+    const roots = candidates.filter((el) => [...el.classList].some((token) => token.startsWith('user-message-') && !token.startsWith('user-message-operation')))
+      .filter((el, _, all) => !all.some((other) => el !== other && other.contains(el)));
+    const text = record.textContent || '';
+    const marker = text.indexOf('资产编号');
+    return {
+      key: (record.getAttribute('data-generated-record-key') || '').slice(0, 8),
+      roots: roots.map((el) => [...el.classList].filter((token) => token.startsWith('user-message-')).join(' ').slice(0, 60)),
+      marker: marker < 0 ? null : JSON.stringify(text.slice(marker, marker + 32)),
+      rootMarker: roots.some((el) => (el.textContent || '').includes('资产编号')),
+      nested: Boolean(record.querySelector(recordSelector)),
+    };
+  });
+  return raf.then((frames) => ({ frames, visibility: document.visibilityState, markers, records }));
 }
 
 export async function observeGeneration(page, { assetId, maxCredits = null }, workspaceUrl, targetId) {
@@ -166,7 +178,6 @@ export async function observeGeneration(page, { assetId, maxCredits = null }, wo
     // OpenCLI retries evaluate() on navigation errors. Never use it to click.
     return stableCredits === null ? page.evaluate(expression) : page.evaluateOnce(expression);
   };
-  let nudges = 0;
   const poll = async (seconds, done) => {
     const deadline = Date.now() + seconds * 1000;
     let state = null;
@@ -179,10 +190,11 @@ export async function observeGeneration(page, { assetId, maxCredits = null }, wo
       if (state === null || done(state)) break;
       if (attempt === seconds || Date.now() + 1000 > deadline) break;
       missing = state?.reason === 'no-record' ? missing + 1 : 0;
-      if (missing > 0 && missing % NUDGE_EVERY_POLLS === 0) {
-        nudges += 1;
-        await page.evaluate(recordListNudgeExpression(nudges % 2 === 1)).catch(() => null);
+      if (missing > 0 && missing % 10 === 1 && process.env.OPENCLI_JIMENG_RECORD_VERBOSE) {
+        const records = await page.evaluate(`(${describeRecords.toString()})()`).catch((error) => String(error));
+        console.error(`[jimeng-agent][records] ${JSON.stringify(records)}`);
       }
+      if (attempt % FRAME_EVERY_POLLS === 0) await forceFrame(page);
       try { await page.sleep(1); } catch { break; }
     }
     return state;
