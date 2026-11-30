@@ -446,6 +446,7 @@ export async function runJimengStatus(page, canonical) {
         collectedFrom: downloaded.collectedFrom || '',
         downloadError: downloaded.error || '',
         downloadNote: downloaded.note || '',
+        ...(downloaded.ok ? { downloadVariant: downloaded.variant } : {}),
         downloadBytes: downloaded.bytes || 0,
         downloadWarning: downloaded.warning || '',
       }
@@ -1044,7 +1045,7 @@ async function downloadTaskVideo(page, match, searchKey, outputDir) {
   // fails closed here.
   if (match.locatorId && match.identityKind !== 'synthetic') {
     const uiDownload = await downloadViaOfficialButton(page, match, searchKey, outputDir, safeId);
-    if (uiDownload.ok) return uiDownload;
+    if (uiDownload.ok) return { ...uiDownload, variant: 'official-button' };
     uiError = uiDownload.error || '';
   }
 
@@ -1055,7 +1056,7 @@ async function downloadTaskVideo(page, match, searchKey, outputDir) {
     const targetPath = path.join(outputDir, `jimeng_${safeId}${ext}`);
     try {
       const savedPath = await downloadUrlToFile(match.mediaUrl, targetPath);
-      return { ok: true, path: savedPath, note: 'api-media-url-fallback' };
+      return { ok: true, path: savedPath, variant: 'api-media-url', note: 'api-media-url-fallback' };
     } catch (err) {
       return { ok: false, error: `api-media-url-fallback-failed: ${err?.message || err}` };
     }
@@ -1137,6 +1138,19 @@ async function downloadViaOfficialButton(page, match, searchKey, outputDir, safe
     )
     : '';
   const expectedBusinessId = identityKind === 'business' ? String(match.dataId || '') : '';
+  const cardHoverTarget = `
+    const slotSelector = '[class*="slot-card-container"]';
+    const card = (root.matches(slotSelector) ? root : root.querySelector(slotSelector))
+      || root.querySelector('[class*="video-card-container"]')
+      || root.querySelector('[class*="video-card"]')
+      || root.querySelector('[class*="agentic-video-card"]')
+      || root;
+    const rect = card.getBoundingClientRect();
+    const point = {
+      x: Math.round(rect.left + rect.width * 0.82),
+      y: Math.round(rect.top + rect.height * 0.18),
+    };
+  `;
 
   // Locate by the exact unique locatorId and read the card text for
   // searchKey re-validation.
@@ -1145,22 +1159,15 @@ async function downloadViaOfficialButton(page, match, searchKey, outputDir, safe
     if (nodes.length !== 1) {
       return { nodeCount: nodes.length, text: '', point: null };
     }
-    const item = nodes[0];
-    item.scrollIntoView({ block: 'center', inline: 'nearest' });
-    const card = item.querySelector('[class*="video-card-container"]')
-      || item.querySelector('[class*="video-card"]')
-      || item.querySelector('[class*="agentic-video-card"]')
-      || item;
-    const rect = card.getBoundingClientRect();
+    const root = nodes[0];
+    root.scrollIntoView({ block: 'center', inline: 'nearest' });
+    ${cardHoverTarget}
     return {
       nodeCount: 1,
-      text: (item.innerText || item.textContent || '').trim(),
-      dataIdAttr: item.getAttribute('data-id') || '',
-      recordIdAttr: item.getAttribute('data-record-id') || '',
-      point: {
-        x: Math.round(rect.left + rect.width * 0.82),
-        y: Math.round(rect.top + rect.height * 0.18),
-      },
+      text: (root.innerText || root.textContent || '').trim(),
+      dataIdAttr: root.getAttribute('data-id') || '',
+      recordIdAttr: root.getAttribute('data-record-id') || '',
+      point,
     };
   })()`);
   const locatedResult = classifyDownloadLocateResult({
@@ -1180,18 +1187,20 @@ async function downloadViaOfficialButton(page, match, searchKey, outputDir, safe
   const marker = `jimeng-official-dl-${Date.now()}`;
   let marked = null;
   const markDeadline = Date.now() + 6_000;
-  while (Date.now() < markDeadline) {
-    // The overlay is installed lazily after the video card finishes loading.
-    // Re-hover only this exact card while waiting; all subsequent lookup stays
-    // rooted under the same unique locator.
-    if (located?.point && typeof page.cdp === 'function') {
-      await page.cdp('Input.dispatchMouseEvent', {
-        type: 'mouseMoved',
-        x: located.point.x,
-        y: located.point.y,
-      }).catch(() => null);
+  for (;;) {
+    // Give the lazy top group the existing hover budget before considering
+    // other groups. The final pass can fall back only if no top group exists.
+    const allowGroupFallback = Date.now() >= markDeadline;
+    if (!allowGroupFallback) {
+      if (located?.point && typeof page.cdp === 'function') {
+        await page.cdp('Input.dispatchMouseEvent', {
+          type: 'mouseMoved',
+          x: located.point.x,
+          y: located.point.y,
+        }).catch(() => null);
+      }
+      await page.sleep(0.5);
     }
-    await page.sleep(0.5);
 
     marked = await page.evaluate(`(() => {
       const visible = (el) => {
@@ -1230,47 +1239,52 @@ async function downloadViaOfficialButton(page, match, searchKey, outputDir, safe
       } else {
         return { ok: false, reason: 'card-identity-mismatch' };
       }
-      const clickableAncestor = (el) => {
-        let current = el;
-        while (current && root.contains(current)) {
+      // CDP hover alone may not mount the top toolbar. Dispatch browser-side
+      // events on the card and its hit target, never on a neighboring card.
+      ${cardHoverTarget}
+      const hovered = document.elementFromPoint(point.x, point.y);
+      const hoverTargets = hovered && hovered !== card && card.contains(hovered)
+        ? [card, hovered]
+        : [card];
+      for (const target of hoverTargets) {
+        for (const type of ['mouseenter', 'mouseover', 'mousemove']) {
+          target.dispatchEvent(new MouseEvent(type, {
+            bubbles: true, clientX: point.x, clientY: point.y,
+          }));
+        }
+      }
+
+      const topGroups = [...card.querySelectorAll('[class*="button-group-"][class*="top"]')];
+      const groups = topGroups.length === 0 && ${allowGroupFallback}
+        ? [...card.querySelectorAll('[class*="button-group-"]')]
+        : topGroups;
+      const clickableAncestor = (el, group) => {
+        for (let current = el; current && current !== group; current = current.parentElement) {
           if (
-            current.matches('button, a, [role="button"]')
+            current.matches('button, a, [role="button"], [class*="operation-button"], [class*="action-button"]')
             || typeof current.onclick === 'function'
           ) {
             return current;
           }
-          if (current === root) break;
-          current = current.parentElement;
         }
         return null;
       };
-      const toUniqueClickable = (elements) => [...new Set(
-        elements.map(clickableAncestor).filter(Boolean),
-      )].filter(visible);
+      const findCandidates = (selector, matches) => [...new Set(groups.flatMap((group) => (
+        [...group.querySelectorAll(selector)]
+          .filter(matches)
+          .map((el) => clickableAncestor(el, group))
+      )))].filter(visible);
 
-      // 1) Explicit text / aria download controls.
-      let candidates = toUniqueClickable(
-        [...root.querySelectorAll('button, [role="button"], div, span, a')]
-          .filter(visible)
-          .filter((el) => {
-            const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || el.textContent || ''))
-              .replace(/\\s+/g, ' ')
-              .trim();
-            return label === '下载' || /^下载/.test(label) || /download/i.test(label);
-          }),
-      );
-
-      // 2) Download icon in card overlay toolbar (arrow-down SVG).
+      let candidates = findCandidates('svg path[d]', (el) => {
+        const d = el.getAttribute('d');
+        return d.startsWith('M12 2a1 1 0 0 1 1 1v10.312') || d.includes('v10.312l4.023') || d.includes('5.73 5.728');
+      });
       if (candidates.length === 0) {
-        candidates = toUniqueClickable(
-          [...root.querySelectorAll('[class*="operation-button"], [class*="action-button"], [class*="card-icon-view"]')]
-            .filter(visible)
-            .filter((el) => {
-              const d = [...el.querySelectorAll('path')].map((p) => p.getAttribute('d') || '').join(' ');
-              // Official download glyph uses a downward arrow path.
-              return d.includes('v10.312l4.023') || d.includes('5.73 5.728');
-            }),
-        );
+        candidates = findCandidates('button, [role="button"], div, span, a', (el) => {
+          if (!visible(el)) return false;
+          const labels = [el.getAttribute('aria-label'), el.getAttribute('title'), el.innerText || el.textContent];
+          return labels.some((label) => /^下载|download/i.test((label || '').trim()));
+        });
       }
 
       if (candidates.length === 0) return { ok: false, reason: 'download-button-not-found' };
@@ -1278,7 +1292,7 @@ async function downloadViaOfficialButton(page, match, searchKey, outputDir, safe
       candidates[0].setAttribute('data-opencli-jimeng-download', ${JSON.stringify(marker)});
       return { ok: true };
     })()`);
-    if (marked?.ok || marked?.reason !== 'download-button-not-found') break;
+    if (marked?.ok || marked?.reason !== 'download-button-not-found' || allowGroupFallback) break;
   }
 
   if (!marked?.ok) {

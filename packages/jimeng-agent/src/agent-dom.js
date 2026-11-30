@@ -14,6 +14,7 @@
  * the caller explicitly requests submit.
  */
 
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -812,6 +813,10 @@ const WORKSPACE_NAVIGATION_BACKOFF_MS = [500, 1_500, 3_000];
  * COMMAND_EXEC error instead of leaking an UNKNOWN bridge error.
  */
 export async function openWorkspace(page, workspaceUrl) {
+  const marker = `window[${JSON.stringify(`__opencliJimengWorkspace_${randomUUID()}`)}]`;
+  // A same-URL goto can reuse a warm document. Mark it before navigating;
+  // a cold session may not have an evaluable page yet.
+  await page.evaluate(`${marker} = true`).catch(() => null);
   let lastError = null;
   for (let attempt = 0; attempt < WORKSPACE_NAVIGATION_ATTEMPTS; attempt += 1) {
     if (attempt > 0) {
@@ -822,15 +827,60 @@ export async function openWorkspace(page, workspaceUrl) {
     }
     try {
       await page.goto(workspaceUrl);
-      return page.getActivePage?.();
     } catch (error) {
       if (!/Navigation rejected/i.test(describeError(error))) throw error;
       lastError = error;
+      continue;
     }
+    const targetId = page.getActivePage?.();
+    await waitForFreshWorkspaceDocument(page, marker);
+    return targetId;
   }
   throw new CommandExecutionError(
     `JIMENG_NAVIGATION_FAILED: ${describeError(lastError)}`,
     `No generation was submitted. The automation tab rejected the Jimeng workspace navigation ${WORKSPACE_NAVIGATION_ATTEMPTS} times in a row; reload the visible Jimeng workspace manually, then retry.`,
+  );
+}
+
+async function waitForFreshWorkspaceDocument(page, marker) {
+  const expression = `({ sameDocument: ${marker} === true, readyState: document.readyState })`;
+  let expired = false;
+  let timer;
+  const poll = async () => {
+    let reloadRequested = false;
+    while (!expired) {
+      const state = await page.evaluate(expression).catch(() => null);
+      if (expired) break;
+      if (state?.sameDocument === false && state.readyState === 'complete') return true;
+      if (state?.sameDocument === true && !reloadRequested) {
+        reloadRequested = true;
+        try {
+          if (typeof page.cdp === 'function') await page.cdp('Page.reload', {});
+          else await page.evaluateOnce?.('location.reload()');
+        } catch {
+          // Navigation may destroy the execution context before the reply.
+          // Only a subsequent document probe can confirm the reload.
+        }
+      }
+      if (!expired) await page.sleep(0.5);
+    }
+    return false;
+  };
+  // The bridge's own command timeout can exceed the navigation budget.
+  try {
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        expired = true;
+        resolve(false);
+      }, 30_000);
+    });
+    if (await Promise.race([timeout, poll()])) return;
+  } finally {
+    clearTimeout(timer);
+  }
+  throw new CommandExecutionError(
+    'JIMENG_NAVIGATION_FAILED: a fresh Jimeng workspace document did not finish loading within 30 seconds',
+    'No generation was submitted. Reload the visible Jimeng workspace manually, then retry.',
   );
 }
 

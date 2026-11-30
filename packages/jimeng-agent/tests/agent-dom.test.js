@@ -1983,6 +1983,7 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
     let mediaVisibilityProbes = 0;
     const clicks = [];
     const openWorkspaceCalls = [];
+    let workspaceWindow = {};
     let simulatedTime = 1_000_000;
     vi.spyOn(Date, 'now').mockImplementation(() => simulatedTime);
 
@@ -1991,6 +1992,7 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
       selectTab: vi.fn(async () => {}),
       goto: vi.fn(async (url) => {
         openWorkspaceCalls.push(url);
+        workspaceWindow = {};
       }),
       sleep: vi.fn(async (seconds) => {
         simulatedTime += Math.max(10, Math.round((seconds || 0.5) * 1000));
@@ -2024,6 +2026,9 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
       }),
       evaluateOnce: vi.fn(async (expr) => generationPage?.evaluateOnce(expr)),
       evaluate: vi.fn(async (expr) => {
+        if (expr.includes('__opencliJimengWorkspace_')) {
+          return Function('window', 'document', `return ${expr}`)(workspaceWindow, { readyState: 'complete' });
+        }
         if (pickerReferences && expr.includes('const referenceLists')) {
           return pickerOpen ? pickerReferences(uploadCount) : [];
         }
@@ -2540,29 +2545,97 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
   });
 });
 
-describe('jimeng-agent/agent-dom — workspace navigation retry', () => {
+describe('jimeng-agent/agent-dom — workspace navigation', () => {
   const WORKSPACE_URL = 'https://jimeng.jianying.com/ai-tool/generate?workspace=11718040705548';
 
   // `failures[i]` is thrown by the i-th `goto`; `null` means that attempt
   // navigates successfully. Attempts and requested backoff are recorded so the
   // bounded budget is asserted without a browser.
-  function navigationPage(failures) {
+  function navigationPage(failures = [], { reloadsOnGoto = true, hasPage = true } = {}) {
     const attempts = [];
     const sleeps = [];
+    const document = { readyState: 'complete' };
+    let window = hasPage ? {} : null;
+    const reload = (readyState = 'complete') => {
+      window = {};
+      document.readyState = readyState;
+    };
     const newTab = vi.fn(async () => 'second-tab');
     const page = {
       async goto(url) {
         attempts.push(url);
         const failure = failures[attempts.length - 1];
         if (failure) throw failure;
+        if (reloadsOnGoto) reload();
+      },
+      async evaluate(expression) {
+        if (!window) throw new Error('No page yet');
+        return Function('window', 'document', `return ${expression}`)(window, document);
       },
       async sleep(seconds) {
         sleeps.push(seconds);
       },
       newTab,
     };
-    return { page, attempts, sleeps, newTab };
+    return { page, attempts, sleeps, newTab, document, reload };
   }
+
+  // A replaced window loses the nonce, even when the target id and route stay the same.
+  it.each([true, false])('accepts a fresh goto without forcing reload (existing page: %s)', async (hasPage) => {
+    const { page, attempts, sleeps } = navigationPage([], { hasPage });
+    page.cdp = vi.fn();
+    page.getActivePage = () => 'leased-generate';
+    await expect(openWorkspace(page, WORKSPACE_URL)).resolves.toBe('leased-generate');
+    expect(attempts).toEqual([WORKSPACE_URL]);
+    expect(page.cdp).not.toHaveBeenCalled();
+    expect(sleeps).toEqual([]);
+  });
+
+  // A same-document goto is not enough; even a new window must finish loading.
+  it.each(['cdp', 'evaluateOnce'])('forces a same-document goto to reload via %s', async (method) => {
+    const { page, attempts, sleeps, document, reload } = navigationPage([], { reloadsOnGoto: false });
+    page.getActivePage = () => 'leased-generate';
+    page.evaluateOnce = vi.fn(async () => {
+      reload('loading');
+      throw new Error('Execution context was destroyed by navigation');
+    });
+    if (method === 'cdp') page.cdp = vi.fn(async () => reload('loading'));
+    const sleep = page.sleep;
+    page.sleep = async (seconds) => {
+      await sleep(seconds);
+      if (sleeps.length === 2) document.readyState = 'complete';
+    };
+
+    await expect(openWorkspace(page, WORKSPACE_URL)).resolves.toBe('leased-generate');
+    expect(attempts).toEqual([WORKSPACE_URL]);
+    expect(sleeps).toEqual([0.5, 0.5]);
+    if (method === 'cdp') {
+      expect(page.cdp).toHaveBeenCalledExactlyOnceWith('Page.reload', {});
+      expect(page.evaluateOnce).not.toHaveBeenCalled();
+    } else {
+      expect(page.evaluateOnce).toHaveBeenCalledExactlyOnceWith('location.reload()');
+    }
+  });
+
+  // A reload response alone is not evidence that the old composer went away.
+  it('fails within the wait budget when the reload leaves the original document', async () => {
+    const { page } = navigationPage([], { reloadsOnGoto: false });
+    page.cdp = vi.fn(async () => ({}));
+    page.sleep = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+    vi.useFakeTimers();
+    try {
+      const result = expect(openWorkspace(page, WORKSPACE_URL)).rejects.toMatchObject({
+        code: 'COMMAND_EXEC',
+        message: expect.stringContaining('JIMENG_NAVIGATION_FAILED'),
+        hint: expect.stringContaining('No generation was submitted'),
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      await result;
+      expect(page.cdp).toHaveBeenCalledExactlyOnceWith('Page.reload', {});
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it('retries the transient "Navigation rejected" answer once and stays in the current tab', async () => {
     const { page, attempts, sleeps, newTab } = navigationPage([new Error('Navigation rejected.'), null]);

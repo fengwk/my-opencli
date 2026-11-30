@@ -79,6 +79,7 @@ export const statusCommand = cli({
     'collectedFrom',
     'downloadBytes',
     'downloadNote',
+    'downloadVariant',
     'downloadError',
     'downloadWarning',
     'downloadSkipped',
