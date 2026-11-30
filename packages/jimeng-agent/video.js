@@ -93,6 +93,11 @@ export const videoCommand = cli({
       help: '0 = prepare only after green checkpoint (default); 1 = formally submit generation after checkpoint passes',
     },
     {
+      name: 'asset-id',
+      valueRequired: true,
+      help: 'Optional 16-character hexadecimal asset id (defaults to a generated id)',
+    },
+    {
       name: 'max-credits',
       // Validate the raw value; OpenCLI's int coercion maps blank input to 0.
       valueRequired: true,

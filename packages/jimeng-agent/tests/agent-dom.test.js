@@ -139,8 +139,17 @@ function createPreferencePage(options = {}) {
       get children() { return $(this.node).children().toArray().map(wrap); }
       get classList() { return (this.node.attribs.class || '').split(/\s+/).filter(Boolean); }
       get className() { return this.node.attribs.class || ''; }
-      get innerText() { return $(this.node).text(); }
+      get innerText() {
+        const value = this.textContent;
+        return state.collapseInnerText ? value.replace(/\s+/g, ' ').trim() : value;
+      }
       get textContent() { return $(this.node).text(); }
+      get nodeType() { return 1; }
+      get childNodes() {
+        return this.node.children.map((child) => child.type === 'text'
+          ? { nodeType: 3, textContent: child.data }
+          : child.attribs ? wrap(child) : { nodeType: 8 });
+      }
       cloneNode() { return wrap($(this.node).clone()[0]); }
       remove() { $(this.node).remove(); }
       replaceWith(node) { $(this.node).replaceWith(node); }
@@ -173,7 +182,10 @@ function createPreferencePage(options = {}) {
     };
     window = {
       innerHeight: 1000,
-      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      getComputedStyle: (el) => ({
+        display: 'block', visibility: 'visible', opacity: '1',
+        ...$(el.node).css(['display', 'visibility', 'opacity']),
+      }),
     };
   }
   render();
@@ -1768,19 +1780,23 @@ const CREDIT_WORKSPACE = '11718040705548';
 const CREDIT_ASSET_ID = 'b7e4f19a2c0d5e68';
 const CREDIT_WORKSPACE_URL = buildWorkspaceUrl(CREDIT_WORKSPACE);
 
-function creditCard(count = 1, total = '90') {
-  return `<section><h3>将生成以下视频（<span>${count}</span>）</h3>
-    <p>本次消耗 0 积分</p><button data-control="credit"><span>${total}</span> 全部生成</button></section>`;
+function creditCard(count = 1, total = '90', attrs = '') {
+  return `<section class="group-Abc123"><div class="header-Abc123">将生成以下视频（<span>${count}</span>）</div>
+    <p>本次消耗 0 积分</p><div role="button" data-control="credit" ${attrs}><span>${total} 全部生成</span></div></section>`;
 }
 
-function chatTurn(id, reply) {
-  return `<div data-message-role="user"><p>生成视频</p>\n<p>资产编号：${id}</p></div>
-    <div data-message-role="assistant"><p>收到</p>${reply}</div>`;
+function chatTurn(id, reply, marker = `资产编号：${id}`) {
+  return `<div data-generated-record-key="record-${id}" class="record-Qwerty"><div class="agentic-record-content-K4ET6s">
+    <div class="user-message-TbhCkq"><div class="bubble-KT43nF"><span>生成视频\n\n${marker}\n\n---\n\n用户提示词</span></div></div>
+    <div class="operations-rE6f8Z user-message-operation-Ab12Cd"><button>修改提示词</button></div>
+    <div class="last-assistant-output-Q3v4hK"><p>收到</p>${reply}</div>
+  </div></div>`;
 }
 
 async function createCreditPage(reply, { other = '', afterClick = reply } = {}) {
-  const chatHtml = (body) => `<div role="log">${chatTurn(CREDIT_ASSET_ID, body)}${other}</div>`;
+  const chatHtml = (body) => `<div class="record-list-Abc123">${chatTurn(CREDIT_ASSET_ID, body)}${other}</div>`;
   const result = createPreferencePage({
+    collapseInnerText: true,
     chatHtml: chatHtml(reply),
     onClick: (control) => { if (control === 'credit') result.state.chatHtml = chatHtml(afterClick); },
   });
@@ -1790,32 +1806,85 @@ async function createCreditPage(reply, { other = '', afterClick = reply } = {}) 
 
 describe('jimeng-agent — credit confirmation', () => {
   it.each([
-    ['within budget', creditCard(), 90, 'queued', 90, true],
-    ['over budget', creditCard(), 89, 'over_budget', 90, false],
-    ['no budget', creditCard(), null, 'card_pending', 90, false],
-    ['two videos', creditCard(2), 90, 'card_mismatch', 90, false],
-    ['fractional total', creditCard(1, '89.5'), 90, 'card_mismatch', null, false],
-    ['already queueing', '<p>排队加速中</p>', 0, 'queued', null, false],
-    ['already submitted with a stale card', `<p>已提交 ✅</p>${creditCard()}`, 90, 'queued', 90, false],
-    ['no signal', '', 90, 'unknown', null, false],
-  ])('reports the matching turn when %s', async (_label, reply, maxCredits, generation, credits, cardClicked) => {
+    ['within budget', creditCard(), 100, 'queued', 90, true, 1],
+    ['equal to budget', creditCard(), 90, 'queued', 90, true, 1],
+    ['two matching labels share a button', creditCard().replace('</span></div>', '</span><span>90 全部生成</span></div>'), 90, 'queued', 90, true, 1],
+    ['over budget', creditCard(), 89, 'over_budget', 90, false, 1],
+    ['no budget', creditCard(), null, 'card_pending', 90, false, 1],
+    ['two videos', creditCard(2), 90, 'card_mismatch', 90, false, 2],
+    ['two buttons', `${creditCard()}<button>90 全部生成</button>`, 90, 'card_mismatch', null, false, 2],
+    ['unsafe integer total', creditCard(1, '9007199254740992'), 90, 'card_mismatch', null, false, 2],
+    ['already queueing', '<p>排队加速中</p>', 0, 'queued', null, false, 0],
+    ['already submitted with a stale card', `<p>已提交 ✅</p>${creditCard()}`, 90, 'queued', 90, false, 0],
+    ['title but no button', '<div>将生成以下视频（1）</div>', 90, 'unknown', null, false, 120],
+    ['hidden button and queue status', `<div style="display:none">已提交 ✅${creditCard()}</div>`, 90, 'unknown', null, false, 120],
+    ['disabled or loading button', creditCard(1, '90', 'aria-busy="true" class="submit-loading-AbCd12"'), 90, 'card_pending', 90, false, 120],
+  ])('reports the matching record when %s', async (_label, reply, maxCredits, generation, credits, cardClicked, seconds) => {
     // A different asset has its own live card; the matching turn alone determines the result.
     const { page, clicks } = await createCreditPage(reply, {
       other: chatTurn('1111111111111111', creditCard()), afterClick: '<p>排队中</p>',
     });
+    const start = Date.now();
     expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits }, CREDIT_WORKSPACE_URL)).toEqual({
       generation, credits, cardClicked, maxCredits,
     });
+    expect(Date.now() - start).toBe(seconds * 1000);
     expect(clicks).toEqual(cardClicked ? ['credit'] : []);
   });
 
-  it('does not combine a target user message with a reply from outside its transcript', async () => {
+  it.each([
+    ['marker only in assistant content', chatTurn('other', `<p>\n资产编号：${CREDIT_ASSET_ID}\n</p>${creditCard()}`, '没有资产编号')],
+    ['nested record', chatTurn(CREDIT_ASSET_ID, `${creditCard()}${chatTurn('other', '')}`)],
+    ['duplicate record', chatTurn(CREDIT_ASSET_ID, creditCard()).repeat(2)],
+    ['card text only in the user content', chatTurn(CREDIT_ASSET_ID, '', `资产编号：${CREDIT_ASSET_ID}\n\n${creditCard()}`)],
+  ])('does not click with %s', async (_label, html) => {
+    // A click requires both one unambiguous record and evidence outside its user content.
     const { page, state, render, clicks } = await createCreditPage('');
-    state.chatHtml = `<div role="log"><div data-message-role="user">资产编号：${CREDIT_ASSET_ID}</div></div>
-      <div role="log"><div data-message-role="assistant">${creditCard()}</div></div>`;
+    state.chatHtml = html;
     render();
     const row = await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 90 }, CREDIT_WORKSPACE_URL);
     expect(row.generation).toBe('unknown');
+    expect(clicks).toEqual([]);
+  });
+
+  it('waits for the same price on consecutive polls before clicking', async () => {
+    const { page, state, render, clicks } = await createCreditPage(creditCard(1, '88'), { afterClick: '<p>已提交 ✅</p>' });
+    const sleep = page.sleep;
+    const start = Date.now();
+    let waits = 0;
+    page.sleep = async (seconds) => {
+      // The first ready price is replaced before the next poll. Only the third
+      // poll may click, once the replacement price has persisted for a second.
+      expect(clicks).toEqual([]);
+      await sleep(seconds);
+      if (++waits === 1) {
+        state.chatHtml = chatTurn(CREDIT_ASSET_ID, creditCard(1, '89'));
+        render();
+      }
+    };
+    expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 90 }, CREDIT_WORKSPACE_URL)).toEqual({
+      generation: 'queued', credits: 89, cardClicked: true, maxCredits: 90,
+    });
+    expect(Date.now() - start).toBe(2_000);
+    expect(clicks).toEqual(['credit']);
+  });
+
+  it('waits while the record is hidden or shows only a title, then observes the queue', async () => {
+    const title = '<div>将生成以下视频（1）</div>';
+    const { page, state, render, clicks } = await createCreditPage(title);
+    state.chatHtml = `<div style="visibility:hidden">${chatTurn(CREDIT_ASSET_ID, creditCard())}</div>`;
+    render();
+    const sleep = page.sleep;
+    let waits = 0;
+    page.sleep = async (seconds) => {
+      await sleep(seconds);
+      state.chatHtml = chatTurn(CREDIT_ASSET_ID, ++waits < 4 ? title : `${title}<p>已提交 ✅</p>`);
+      render();
+    };
+    expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 90 }, CREDIT_WORKSPACE_URL)).toEqual({
+      generation: 'queued', credits: null, cardClicked: false, maxCredits: 90,
+    });
+    expect(waits).toBe(4);
     expect(clicks).toEqual([]);
   });
 
@@ -1833,22 +1902,30 @@ describe('jimeng-agent — credit confirmation', () => {
     const { page, clicks } = await createCreditPage(creditCard(), {
       other: chatTurn('1111111111111111', '<p>已提交 ✅</p>'),
     });
+    const evaluateOnce = page.evaluateOnce.bind(page);
+    page.evaluateOnce = vi.fn(async (expr) => {
+      await evaluateOnce(expr);
+      throw new Error('bridge lost the reply after dispatch');
+    });
+    const start = Date.now();
     expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 90 }, CREDIT_WORKSPACE_URL)).toEqual({
       generation: 'click_unverified', credits: 90, cardClicked: true, maxCredits: 90,
     });
     expect(clicks).toEqual(['credit']);
+    expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
+    expect(Date.now() - start).toBe(91_000); // One stabilizing poll, then the 90-second verification window.
   });
 
   it('revalidates the total if the DOM changes just before the click', async () => {
     const { page, state, render, clicks } = await createCreditPage(creditCard());
     const oldEvaluateOnce = page.evaluateOnce.bind(page);
     page.evaluateOnce = (expr) => {
-      state.chatHtml = chatTurn(CREDIT_ASSET_ID, creditCard(1, '91'));
+      state.chatHtml = chatTurn(CREDIT_ASSET_ID, creditCard(1, '89'));
       render();
       return oldEvaluateOnce(expr);
     };
     expect(await observeGeneration(page, { assetId: CREDIT_ASSET_ID, maxCredits: 90 }, CREDIT_WORKSPACE_URL)).toEqual({
-      generation: 'over_budget', credits: 91, cardClicked: false, maxCredits: 90,
+      generation: 'card_pending', credits: 89, cardClicked: false, maxCredits: 90,
     });
     expect(clicks).toEqual([]);
   });
@@ -1959,7 +2036,7 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
           return { ok: true, selector: '#reference-upload' };
         }
         if (uploadSnapshot && expr.includes('const registry = Object.create(null)')) return [];
-        if (expr.startsWith('(function inspectTurn(')) return generationPage?.evaluate(expr);
+        if (expr.startsWith('(function inspectRecord(')) return generationPage?.evaluate(expr);
         // The workspace probe runs on the leased page; the media-decode probe
         // happens later, just before uploads, when visibility can have changed.
         if (expr === 'document.visibilityState') {
@@ -2090,7 +2167,7 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
       cardClicked: false,
       maxCredits: null,
     });
-    expect(page.evaluate.mock.calls.some(([expr]) => expr.startsWith('(function inspectTurn('))).toBe(false);
+    expect(page.evaluate.mock.calls.some(([expr]) => expr.startsWith('(function inspectRecord('))).toBe(false);
     expect(page.clicks.some((c) => c.includes('submit'))).toBe(false);
     expect(page.selectTab).not.toHaveBeenCalled(); // Already visible: leave tab selection alone.
   });
@@ -2246,7 +2323,7 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
     expect(page.submitAttempts).toBe(1);
     expect(chat.clicks).toEqual(['credit']);
     expect(page.evaluateOnce).toHaveBeenCalledTimes(1);
-    const firstCardProbe = page.evaluate.mock.calls.findIndex(([expr]) => expr.startsWith('(function inspectTurn('));
+    const firstCardProbe = page.evaluate.mock.calls.findIndex(([expr]) => expr.startsWith('(function inspectRecord('));
     expect(page.evaluate.mock.invocationCallOrder[firstCardProbe])
       .toBeGreaterThan(page.readNetworkCapture.mock.invocationCallOrder.at(-1));
   });

@@ -1241,10 +1241,10 @@ function assertNoDraftReferences(dock) {
 /**
  * Remove removable reference cards from the dock strip.
  *
- * Jimeng renders the remove button only after the reference group has been
- * hovered, and it becomes clickable while the specific card is hovered. We
- * first hover the group area so the buttons render, then hover the card
- * itself, then click its remove button. The control is matched through
+ * Jimeng renders the remove button only after the reference group and specific
+ * card are hovered. After CDP hover, the card-scoped control is checked; only
+ * if it remains hidden are page-context mouse events dispatched to the unique
+ * group and card before a bounded re-check. The control is matched through
  * {@link REMOVE_CONTROL_SELECTOR} so both the legacy
  * `[data-reference-remove-button="true"]` attribute and the current
  * `.remove-button-<hash>` element resolve.
@@ -1253,24 +1253,58 @@ function assertNoDraftReferences(dock) {
  * control and cannot be cleared; they expose no asset to the mention picker
  * and do not shift @图片N numbering.
  */
-async function markReferenceRemoveControl(page, marker) {
+function referenceCardsAtPoint(x, y) {
+  return [...document.querySelectorAll('[class*="reference-item-"]')].filter((el) => {
+    const r = el.getBoundingClientRect();
+    return [...el.classList].some((name) => (
+      !name.startsWith('reference-item-content-') && /^reference-item-[A-Za-z0-9_-]+$/.test(name)
+    ))
+      && r.width > 0 && r.height > 0
+      && Math.abs((r.left + r.width / 2) - x) < 12
+      && Math.abs((r.top + r.height / 2) - y) < 12;
+  });
+}
+
+async function markReferenceRemoveControl(page, marker, cardX, cardY) {
   return page.evaluate(`(() => {
+    const cards = (${referenceCardsAtPoint.toString()})(${cardX}, ${cardY});
+    if (cards.length !== 1) return { ok: false, cardCount: cards.length };
     // The button may still be opacity-0 / zero-sized until the hover CSS
-    // transition finishes; synthetic clicks do not need hit-testing, so only
-    // exclude buttons that are not rendered at all (display:none / hidden).
-    const candidates = [...document.querySelectorAll(${JSON.stringify(REMOVE_CONTROL_SELECTOR)})]
+    // transition finishes; only exclude controls not rendered at all.
+    const candidates = [...cards[0].querySelectorAll(${JSON.stringify(REMOVE_CONTROL_SELECTOR)})]
       .filter((el) => {
         if (!(el instanceof HTMLElement)) return false;
         const style = window.getComputedStyle(el);
         return style.display !== 'none' && style.visibility !== 'hidden';
       });
-    if (candidates.length === 0) return { ok: false, count: 0 };
+    if (candidates.length !== 1) return { ok: false, count: candidates.length };
     candidates[0].setAttribute(${JSON.stringify(TARGET_ATTR)}, ${JSON.stringify(marker)});
     return { ok: true, count: candidates.length };
   })()`);
 }
 
-async function clearReferenceAssets(page) {
+export async function dispatchReferenceHoverEvents(page, cardX, cardY) {
+  return page.evaluate(`(() => {
+    const x = ${cardX};
+    const y = ${cardY};
+    const cards = (${referenceCardsAtPoint.toString()})(x, y);
+    if (cards.length !== 1) return { ok: false, cardCount: cards.length };
+    const card = cards[0];
+    const groups = [...document.querySelectorAll('[class*="reference-group-"]')].filter((el) =>
+      [...el.classList].some((name) => /^reference-group-[A-Za-z0-9_-]+$/.test(name))
+      && el.contains(card));
+    if (groups.length !== 1) return { ok: false, cardCount: cards.length, groupCount: groups.length };
+    const init = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y };
+    for (const target of [groups[0], card]) {
+      target.dispatchEvent(new MouseEvent('mouseenter', init));
+      target.dispatchEvent(new MouseEvent('mouseover', init));
+      target.dispatchEvent(new MouseEvent('mousemove', init));
+    }
+    return { ok: true };
+  })()`);
+}
+
+export async function clearReferenceAssets(page) {
   const maxReferences = 24;
   for (let removed = 0; removed < maxReferences; removed += 1) {
     const before = await collectDockReferenceSnapshot(page);
@@ -1284,98 +1318,42 @@ async function clearReferenceAssets(page) {
     ));
     if (!removable) return; // The caller verifies that only empty slots remain.
 
-    // Pass 1: hover the group so the remove buttons render into the DOM.
-    await page.cdp('Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: Math.round(removable.left + removable.width / 2),
-      y: Math.round(removable.top + removable.height / 2),
-    }).catch(() => null);
-    await page.sleep(0.5);
-
-    // Pass 2: hover the card element itself (real move + synthetic events).
-    const cardX = Math.round(removable.left + removable.width / 2);
-    const cardY = Math.round(removable.top + Math.max(8, removable.height / 2));
-    await page.cdp('Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: cardX,
-      y: cardY,
-    }).catch(() => null);
-    await page.evaluate(`(() => {
-      const card = [...document.querySelectorAll('[class]')].find((el) => {
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0
-          && Math.abs((r.left + r.width / 2) - ${cardX}) < 12
-          && Math.abs((r.top + r.height / 2) - ${cardY}) < 12
-          && /reference-item-/.test(String(el.className || ''));
-      });
-      if (!card) return;
-      const init = {
-        bubbles: true,
-        cancelable: true,
-        view: window,
-        clientX: ${cardX},
-        clientY: ${cardY},
-      };
-      try { card.dispatchEvent(new PointerEvent('pointerover', init)); } catch (_) {}
-      try { card.dispatchEvent(new PointerEvent('pointermove', init)); } catch (_) {}
-      card.dispatchEvent(new MouseEvent('mouseover', init));
-      card.dispatchEvent(new MouseEvent('mousemove', init));
-      try { card.dispatchEvent(new MouseEvent('mouseenter', init)); } catch (_) {}
-    })()`);
-    await page.sleep(0.4);
-
     const marker = nextMarker(`reference-remove-${removed}`);
-    let marked = await markReferenceRemoveControl(page, marker);
-    if (!marked?.ok) {
-      // Layout may have shifted since the snapshot (previous card removal
-      // animates the strip), so re-collect and hover several hotspot points
-      // around the card before giving up.
-      const refreshed = await collectDockReferenceSnapshot(page);
-      const target = (refreshed.cards || []).find((entry) => (
-        entry.identity
-        && entry.width > 0
-        && entry.height > 0
-        && !isUploadSlotEntry(entry)
-      )) || removable;
-      const points = [
-        [target.left + target.width / 2, target.top + target.height / 2],
-        [target.left + 4, target.top + 4],
-        [target.left + target.width - 4, target.top + 4],
-        [target.left + 4, target.top + target.height - 4],
-        [target.left + target.width - 4, target.top + target.height - 4],
-      ];
-      for (const [hotX, hotY] of points) {
+    let marked = { ok: false };
+    const hoverDeadline = Date.now() + 2_000;
+    for (let attempt = 0; attempt < 8 && Date.now() < hoverDeadline && !marked?.ok; attempt += 1) {
+      // Re-read the card's current position each pass: the reference strip can
+      // re-render or shift while hover state is being applied.
+      const current = attempt === 0 ? before : await collectDockReferenceSnapshot(page);
+      const target = (current.cards || []).find((entry) => entry.identity === removable.identity);
+      let cardX;
+      let cardY;
+      if (target && target.width > 0 && target.height > 0) {
+        cardX = Math.round(target.left + target.width / 2);
+        cardY = Math.round(target.top + target.height / 2);
         await page.cdp('Input.dispatchMouseEvent', {
           type: 'mouseMoved',
-          x: Math.round(hotX),
-          y: Math.round(hotY),
+          x: cardX,
+          y: cardY,
         }).catch(() => null);
-        await page.evaluate(`(() => {
-          const card = [...document.querySelectorAll('[class]')].find((el) => {
-            const r = el.getBoundingClientRect();
-            return r.width > 0 && r.height > 0
-              && Math.abs((r.left + r.width / 2) - ${hotX}) < 12
-              && Math.abs((r.top + r.height / 2) - ${hotY}) < 12
-              && /reference-item-/.test(String(el.className || ''));
-          });
-          if (!card) return;
-          const init = {
-            bubbles: true,
-            cancelable: true,
-            view: window,
-            clientX: ${hotX},
-            clientY: ${hotY},
-          };
-          try { card.dispatchEvent(new PointerEvent('pointerover', init)); } catch (_) {}
-          try { card.dispatchEvent(new PointerEvent('pointermove', init)); } catch (_) {}
-          card.dispatchEvent(new MouseEvent('mouseover', init));
-          card.dispatchEvent(new MouseEvent('mousemove', init));
-          try { card.dispatchEvent(new MouseEvent('mouseenter', init)); } catch (_) {}
-        })()`);
-        await page.sleep(0.35);
-        marked = await markReferenceRemoveControl(page, marker);
-        if (marked?.ok) break;
+        // Check the control after real hover first. Synthetic events are the
+        // recovery path only when CDP hover left it hidden.
+        marked = await markReferenceRemoveControl(page, marker, cardX, cardY);
+        if (!marked?.ok) {
+          await dispatchReferenceHoverEvents(page, cardX, cardY).catch(() => null);
+          await page.sleep(0.2);
+          // Re-render can move the card while hover state is applied; re-find
+          // the same identity and check the control at its latest center.
+          const afterHover = await collectDockReferenceSnapshot(page);
+          const refreshed = (afterHover.cards || []).find((entry) => entry.identity === removable.identity);
+          if (refreshed && refreshed.width > 0 && refreshed.height > 0) {
+            cardX = Math.round(refreshed.left + refreshed.width / 2);
+            cardY = Math.round(refreshed.top + refreshed.height / 2);
+            marked = await markReferenceRemoveControl(page, marker, cardX, cardY);
+          }
+        }
       }
+      if (!marked?.ok) await page.sleep(0.2);
     }
     if (!marked?.ok) {
       const diagnostics = (before.cards || []).map((card) => ({

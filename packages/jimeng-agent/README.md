@@ -377,7 +377,7 @@ OPENCLI_BROWSER_COMMAND_TIMEOUT=300 opencli jimeng-agent video \
   --submit 0
 
 # Formal submit after the same checkpoint passes
-OPENCLI_BROWSER_COMMAND_TIMEOUT=300 opencli jimeng-agent video \
+OPENCLI_BROWSER_COMMAND_TIMEOUT=360 opencli jimeng-agent video \
   --workspace <workspace-id> \
   --image ./人物.png \
   --video ./动作.mp4 \
@@ -385,8 +385,9 @@ OPENCLI_BROWSER_COMMAND_TIMEOUT=300 opencli jimeng-agent video \
   --duration 5 \
   --ratio 16:9 \
   --model-version seedance2.0 \
+  --asset-id b7e4f19a2c0d5e68 \
+  --max-credits 90 \
   --submit 1
-# Result includes auto-generated `asset-id` (16-char hex). Use it with status --search-key.
 ```
 
 Reference flags are repeatable. Labels are assigned independently by media kind
@@ -425,8 +426,11 @@ uploads also need Chrome to decode local media metadata in a visible document.
 The default remains `--window foreground`. An explicit `--window background`
 still controls the window preference; it does not waive the tab visibility check.
 
-Each `video` run auto-generates a 16-char hex `asset-id`, embeds `资产编号：<id>` into
-the agent prompt, and returns it in the CLI result for later `status --search-key`.
+`video` generates a 16-character hexadecimal `asset-id` unless you supply a
+unique `--asset-id <16 hex>` for the new submission. The supplied ID is
+lowercased. `video` embeds `资产编号：<id>` in the prompt and returns the ID for
+`confirm` or `status --search-key`. Supply an ID in advance if you need to
+look up the submission even when `video` cannot return a result.
 
 ## Two-phase gates
 
@@ -503,21 +507,27 @@ Failure phase: `checkpoint`. This gate does **not** reopen or re-check the Auto 
 
 With `video --submit 1`, a confirmed submit ACK means the conversation accepted
 the request, not necessarily that video generation has been queued. `video`
-briefly waits for the assistant reply immediately after the user message with
-this `asset-id`. Set `--max-credits <integer >= 0>` to allow one click on that
-reply's `全部生成` button, and only for a single-video card whose integer total
-is at or below the budget. Without the flag, `video` never clicks a card.
+polls once a second for up to 120 seconds for the generation record whose user
+message carries this `asset-id`. Set `--max-credits <integer >= 0>` to allow one
+click on that record's `全部生成` button, only when a single-video card shows the
+same integer total within budget on two consecutive polls. It checks the total
+again before clicking, then waits up to 90 seconds for a queue signal. Without
+the flag, `video` never clicks a card.
 The budget applies only to confirmation cards; it does not limit tasks that
 Jimeng starts without a card.
 
 To confirm an existing turn without sending another message:
 
 ```bash
-opencli jimeng-agent confirm \
+OPENCLI_BROWSER_COMMAND_TIMEOUT=300 opencli jimeng-agent confirm \
   --workspace <workspace-id> \
   --asset-id b7e4f19a2c0d5e68 \
   --max-credits 90
 ```
+
+Set the OpenCLI timeout as in the examples so it does not interrupt these waits.
+Jimeng virtualizes old records; if the requested record is not rendered,
+`confirm` returns `unknown` rather than clicking another record.
 
 Both commands return `credits` (observed card total or `null`), `card-clicked`
 (boolean; at most one click), `max-credits` (the supplied budget or `null`),

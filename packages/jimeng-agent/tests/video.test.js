@@ -26,12 +26,14 @@ describe('jimeng-agent/video command registration', () => {
     expect(videoCommand.access).toBe('write');
   });
 
-  it('exposes repeatable media flags and a retry flag defaulting to zero', () => {
+  it('exposes repeatable media flags, a default retry, and optional asset-id', () => {
     const byName = new Map(videoCommand.args.map((arg) => [arg.name, arg]));
     for (const name of ['image', 'video', 'audio']) {
       expect(byName.get(name)).toMatchObject({ repeatable: true, valueRequired: true });
     }
     expect(byName.get('retry')).toMatchObject({ type: 'int', default: 0 });
+    expect(byName.get('asset-id')).toMatchObject({ valueRequired: true });
+    expect(byName.get('asset-id')).not.toHaveProperty('required', true);
   });
 
   it('defaults to a foreground window so Jimeng can decode media references', () => {
@@ -44,6 +46,10 @@ describe('jimeng-agent/video command registration', () => {
 
   it('performs pure contract validation before a browser session is used', () => {
     expect(() => videoCommand.validateArgs(validArgs())).not.toThrow();
+    expect(() => videoCommand.validateArgs(validArgs({ 'asset-id': 'ABCDEF0123456789' }))).not.toThrow();
+    for (const assetId of ['', 'abcdef012345678', '0123456789abcdeg']) {
+      expect(() => videoCommand.validateArgs(validArgs({ 'asset-id': assetId }))).toThrow(ArgumentError);
+    }
     expect(() => videoCommand.validateArgs(validArgs({ retry: -1 }))).toThrow(ArgumentError);
     expect(() => videoCommand.validateArgs(validArgs({ ratio: '7:7' }))).toThrow(ArgumentError);
   });

@@ -1,128 +1,172 @@
-import { ASSET_ID_LINE_PREFIX } from './contract.js';
-
-const POLLS = 25;
-const POLL_SECONDS = 0.4;
+const OBSERVE_SECONDS = 120;
+const VERIFY_SECONDS = 90;
 
 export function generationResult(generation, maxCredits = null, credits = null, cardClicked = false) {
   return { generation, credits, cardClicked, maxCredits };
 }
 
-// Runs in the page. Both inspection and the optional click use the same
-// lookup, so a re-render cannot redirect a previously found button to a
-// different turn or total. Do not infer message roles from card/prose text.
-function inspectTurn(workspaceUrl, assetMarker, maxCredits, click) {
-  const unknown = { generation: 'unknown' };
+// Runs in the page. A paid click rechecks the record, target and stable total
+// atomically rather than retaining a DOM handle across polls.
+function inspectRecord(workspaceUrl, assetId, maxCredits, stableCredits) {
+  const waiting = { generation: 'waiting' };
   const current = new URL(location.href);
   const expected = new URL(workspaceUrl);
   if (current.origin !== expected.origin || current.pathname !== expected.pathname
     || current.searchParams.get('workspace') !== expected.searchParams.get('workspace')
     || current.searchParams.get('type') !== expected.searchParams.get('type')
-    || document.visibilityState !== 'visible') return unknown;
+    || document.visibilityState !== 'visible') return waiting;
 
-  const visible = (el) => {
-    if (el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
-    const rect = el.getBoundingClientRect();
-    if (!rect.width || !rect.height) return false;
-    for (let node = el; node; node = node.parentElement) {
-      const style = window.getComputedStyle(node);
-      if (style.display === 'none' || style.visibility === 'hidden'
-        || style.visibility === 'collapse' || style.opacity === '0') return false;
+  const recordSelector = '[data-generated-record-key]';
+  const innermost = (elements) => elements.filter((el) => !elements.some((other) => el !== other && el.contains(other)));
+  const matches = [];
+  for (const record of document.querySelectorAll(recordSelector)) {
+    const candidates = [...record.querySelectorAll('[class*="user-message-"]')].filter((el) => (
+      el.closest(recordSelector) === record && [...el.classList].some((token) => (
+        token.startsWith('user-message-') && !token.startsWith('user-message-operation')
+      ))
+    ));
+    const roots = candidates.filter((el) => !candidates.some((other) => el !== other && other.contains(el)));
+    if (roots.length !== 1) continue;
+    // Only the first anchor belongs to this submission. The caller's prompt
+    // may quote other asset IDs after the separator. innerText loses newlines.
+    const id = roots[0].textContent.normalize('NFKC').split(/\r?\n/)
+      .map((line) => /^资产编号[:：]\s*([a-f0-9]{16})$/i.exec(line.trim())).find(Boolean)?.[1];
+    if (id?.toLowerCase() === assetId) matches.push({ record, userRoot: roots[0] });
+  }
+  if (matches.length !== 1) return waiting;
+  const { record, userRoot } = matches[0];
+  if (record.querySelector(recordSelector)) return waiting;
+
+  const hiddenCache = new Map();
+  const hidden = (el) => {
+    if (!el) return false;
+    if (!hiddenCache.has(el)) {
+      const style = window.getComputedStyle(el);
+      hiddenCache.set(el, style.display === 'none' || style.visibility === 'hidden'
+        || style.visibility === 'collapse' || style.opacity === '0' || hidden(el.parentElement));
     }
-    return true;
+    return hiddenCache.get(el);
   };
-  const text = (el) => (el.innerText ?? el.textContent ?? '').replace(/[０-９（）：]/g,
-    (char) => String.fromCharCode(char.charCodeAt(0) - 0xfee0));
-  const roleSelector = '[data-message-role], [data-author-role], [data-role="user"], [data-role="assistant"]';
-  const role = (el) => el.getAttribute('data-message-role') ?? el.getAttribute('data-author-role') ?? el.getAttribute('data-role');
-  const messages = [...document.querySelectorAll(roleSelector)].filter((el) => (
-    !el.parentElement?.closest(roleSelector) && !el.closest('[contenteditable="true"]')
-  ));
-  const marker = assetMarker.normalize('NFKC').toLowerCase();
-  // The adapter's anchor precedes caller-supplied prompt text. A later line
-  // quoting another asset's anchor must not make this that asset's message.
-  const ownMarker = (el) => text(el).toLowerCase().split(/\r?\n/).map((line) => line.trim())
-    .find((line) => /^资产编号:[a-f0-9]{16}$/.test(line));
-  const users = messages.filter((el) => role(el) === 'user' && visible(el)
-    && !el.querySelector(roleSelector) && ownMarker(el) === marker);
-  if (users.length !== 1) return unknown;
-  const user = users[0];
-  // A role=log identifies a transcript. Without one, require message siblings
-  // rather than guessing whether separate containers are the same chat.
-  const next = messages[messages.indexOf(user) + 1];
-  if (!next || role(next) !== 'assistant' || !visible(next)) return unknown;
-  const transcript = user.closest('[role="log"]');
-  if (next.closest('[role="log"]') !== transcript
-    || (!transcript && user.parentElement !== next.parentElement)) return unknown;
-  // Never inspect content in a nested message, even if the outer message is
-  // marked assistant. The boundary must be unambiguous before any paid click.
-  if (next.querySelector(roleSelector)) return unknown;
+  const visibleCache = new Map();
+  const visible = (el) => {
+    if (!visibleCache.has(el)) {
+      const rect = hidden(el) ? null : el.getBoundingClientRect();
+      visibleCache.set(el, !!rect && rect.width > 0 && rect.height > 0);
+    }
+    return visibleCache.get(el);
+  };
+  const inScope = (el) => el !== record && record.contains(el) && !userRoot.contains(el);
+  const elements = [...record.querySelectorAll('*')].filter((el) => inScope(el) && visible(el));
+  const textCache = new Map();
+  const visibleText = (el) => {
+    if (el === userRoot || !visible(el)) return '';
+    if (!textCache.has(el)) {
+      // Exclude the prompt and hidden descendants even when inspecting a
+      // wrapper that contains them.
+      textCache.set(el, Array.from(el.childNodes, (node) => (
+        node.nodeType === 1 ? visibleText(node) : node.nodeType === 3 ? node.textContent : ''
+      )).join(''));
+    }
+    return textCache.get(el);
+  };
+  const cleanText = (el) => visibleText(el).normalize('NFKC').replace(/\s+/g, ' ').trim();
+  const queuedPattern = /^(?:已提交(?:生成)?\s*[✅✔✓️]*|(?:视频)?\s*(?:正在)?排队(?:加速)?中|(?:已加入|已进入)(?:生成)?队列|队列中)[.…。]*$/;
+  const isQueued = elements.some((el) => queuedPattern.test(cleanText(el)));
 
-  const cleanText = (el) => text(el).replace(/\s+/g, ' ').trim();
-  const content = [next, ...next.querySelectorAll('*')];
-  const queued = /^(?:已提交(?:生成)?\s*[✅✔✓️]*|(?:视频)?\s*(?:正在)?排队(?:加速)?中|(?:已加入|已进入)(?:生成)?队列|队列中)[.…。]*$/;
-  const isQueued = content.some((el) => queued.test(cleanText(el)) && visible(el));
-
-  const titles = content.filter((el) => /^将生成以下视频\s*\(/.test(cleanText(el)) && visible(el));
-  // Match a title even when its text is split over nested spans. Keep only
-  // the innermost title candidate rather than also counting its wrappers.
-  const headings = titles.filter((el) => !titles.some((child) => child !== el && el.contains(child)));
-  const buttons = [...next.querySelectorAll('button, [role="button"]')].filter((el) => (
-    cleanText(el).endsWith('全部生成') && visible(el)
-  ));
-  const count = headings.length === 1 ? /^将生成以下视频\s*\(\s*(\d+)\s*\)$/.exec(cleanText(headings[0])) : null;
-  const button = buttons.length === 1 ? buttons[0] : null;
-  const total = button ? /^(\d+)\s*全部生成$/.exec(cleanText(button)) : null;
-  const parsed = total ? Number(total[1]) : null;
-  const credits = Number.isSafeInteger(parsed) ? parsed : null;
+  const totalPattern = /^(\d+)\s*全部生成$/;
+  const buttons = new Map();
+  for (const el of innermost(elements.filter((el) => totalPattern.test(cleanText(el))))) {
+    const control = el.closest('button,[role="button"]');
+    const target = control && inScope(control) ? control : el;
+    const total = Number(totalPattern.exec(cleanText(el))[1]);
+    const entry = buttons.get(target) ?? { totals: new Set(), labels: [] };
+    entry.totals.add(total);
+    entry.labels.push(el);
+    buttons.set(target, entry);
+  }
+  const [button, entry] = buttons.size === 1 ? buttons.entries().next().value : [];
+  const total = entry?.totals.size === 1 ? entry.totals.values().next().value : null;
+  const credits = Number.isSafeInteger(total) ? total : null;
   if (isQueued) return { generation: 'queued', credits };
-  if (!headings.length && !buttons.length) return unknown;
-  if (Number(count?.[1]) !== 1 || credits === null || !button) return { generation: 'card_mismatch', credits };
+  if (!buttons.size) return waiting;
+
+  const titlePattern = /^将生成以下视频\s*\(\s*(\d+)\s*\)$/;
+  const titles = innermost(elements.filter((el) => titlePattern.test(cleanText(el))));
+  if (!button || credits === null || titles.length !== 1 || Number(titlePattern.exec(cleanText(titles[0]))[1]) !== 1) {
+    return { generation: 'card_mismatch', credits };
+  }
   if (maxCredits === null) return { generation: 'card_pending', credits };
   if (!Number.isSafeInteger(maxCredits) || credits > maxCredits) return { generation: 'over_budget', credits };
-  const ready = typeof button.click === 'function' && !button.closest(':disabled, [aria-disabled="true"]');
-  if (click && ready) {
+  const blocked = (el) => {
+    for (let node = el; node && record.contains(node); node = node.parentElement) {
+      if (node.matches(':disabled, [disabled], [aria-disabled="true"], [aria-busy="true"]')
+        || [...node.classList].some((token) => /disabled|loading/i.test(token))) return true;
+    }
+    return false;
+  };
+  const ready = visible(button) && typeof button.click === 'function' && !entry.labels.some(blocked);
+  if (ready && credits === stableCredits) {
     button.click();
-    return { generation: 'card_pending', credits, clicked: true };
+    return { generation: 'ready', credits, clicked: true };
   }
-  return { generation: 'card_pending', credits, ready };
+  return { generation: ready ? 'ready' : 'card_pending', credits };
 }
 
 export async function observeGeneration(page, { assetId, maxCredits = null }, workspaceUrl, targetId) {
-  const args = [workspaceUrl, `${ASSET_ID_LINE_PREFIX}${assetId}`, maxCredits].map((value) => JSON.stringify(value)).join(', ');
   const canClick = typeof page.evaluateOnce === 'function';
-  const probe = (click = false) => {
+  const probe = (stableCredits = null) => {
     if (page.getActivePage?.() !== targetId) return null;
-    const expression = `(${inspectTurn.toString()})(${args}, ${click})`;
+    const args = JSON.stringify([workspaceUrl, assetId, maxCredits, stableCredits]);
+    const expression = `(${inspectRecord.toString()})(...${args})`;
     // OpenCLI retries evaluate() on navigation errors. Never use it to click.
-    return click ? page.evaluateOnce(expression) : page.evaluate(expression);
+    return stableCredits === null ? page.evaluate(expression) : page.evaluateOnce(expression);
   };
-  const poll = async (done) => {
+  const poll = async (seconds, done) => {
+    const deadline = Date.now() + seconds * 1000;
     let state = null;
-    for (let attempt = 0; attempt < POLLS; attempt += 1) {
-      try {
-        state = await probe();
-        if (done(state)) break;
-        if (attempt + 1 < POLLS) await page.sleep(POLL_SECONDS);
-      } catch {
-        break;
-      }
+    for (let attempt = 0; attempt <= seconds && Date.now() <= deadline; attempt += 1) {
+      let observed;
+      try { observed = await probe(); } catch { observed = { generation: 'waiting' }; }
+      if (Date.now() > deadline) break;
+      state = observed;
+      if (state === null || done(state)) break;
+      if (attempt === seconds || Date.now() + 1000 > deadline) break;
+      try { await page.sleep(1); } catch { break; }
     }
     return state;
   };
-  const state = await poll((observed) => observed?.generation === 'queued'
-    || observed?.generation === 'over_budget'
-    || (observed?.generation === 'card_pending' && (maxCredits === null || observed.ready)));
-  if (!state?.ready || !canClick) return generationResult(state?.generation ?? 'unknown', maxCredits, state?.credits);
+  const publicResult = (state) => {
+    const generation = state?.generation;
+    return generationResult(generation === 'ready' ? 'card_pending'
+      : !generation || generation === 'waiting' ? 'unknown' : generation, maxCredits, state?.credits);
+  };
+
+  let previous = null;
+  let consecutive = 0;
+  let stableReady = false;
+  const state = await poll(OBSERVE_SECONDS, (current) => {
+    if (current?.generation === 'queued') return true;
+    const same = current?.generation === previous?.generation
+      && (current?.generation !== 'ready' || current.credits === previous.credits);
+    consecutive = same ? consecutive + 1 : 1;
+    previous = current;
+    const generation = current?.generation;
+    stableReady = generation === 'ready' && consecutive >= 2;
+    return stableReady
+      || (consecutive >= 2 && (generation === 'over_budget' || (generation === 'card_pending' && maxCredits === null)))
+      || (consecutive >= 3 && generation === 'card_mismatch');
+  });
+  if (!stableReady || !canClick) return publicResult(state);
 
   let clicked;
   try {
-    clicked = await probe(true);
+    clicked = await probe(state.credits);
   } catch {
-    // The bridge could have lost the response after dispatch; check the UI
-    // but never replay the click.
+    // The bridge could have lost the response after dispatch; verify in the
+    // UI but never replay the click.
     clicked = { clicked: true, credits: state.credits };
   }
-  if (!clicked?.clicked) return generationResult(clicked?.generation ?? 'unknown', maxCredits, clicked?.credits);
-  const after = await poll((observed) => observed?.generation === 'queued');
+  if (!clicked?.clicked) return publicResult(clicked);
+  const after = await poll(VERIFY_SECONDS, (observed) => observed?.generation === 'queued');
   return generationResult(after?.generation === 'queued' ? 'queued' : 'click_unverified', maxCredits, clicked.credits, true);
 }
