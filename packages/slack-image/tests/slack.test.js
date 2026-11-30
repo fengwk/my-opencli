@@ -66,6 +66,19 @@ function browser(html, href = canonical) {
   return { page, location, setHtml, click, reload, scroll };
 }
 
+function leaseInProfile(fixture, profile, id, onActivate) {
+  const { page } = fixture;
+  const evaluate = page.evaluate.getMockImplementation();
+  page.evaluate.mockImplementation(async js => js === 'document.visibilityState' ?
+    (profile.active === id ? 'visible' : 'hidden') : evaluate(js));
+  page.getActivePage = () => id;
+  page.selectTab = vi.fn(async selected => {
+    profile.active = selected;
+    if (selected === id) onActivate?.();
+  });
+  return fixture;
+}
+
 const header = `<div data-qa="user-button"><img src="https://ca.slack-edge.com/TTEST-UME-avatar"></div>
 <div data-qa="view_header"><span data-qa="channel_name">dot</span><button data-qa="app_about"></button></div>`;
 const sender = (id, name, app = false) => `<b data-qa="message_sender_name" data-message-sender="${id}">${name}</b>${app ? '<span data-qa="message_sender_app_badge">App</span>' : ''}`;
@@ -96,8 +109,10 @@ describe('browser-only Slack thread', () => {
 
   // The row DOM has a text-only acknowledgement followed by two images in a compact Bot reply.
   it('returns all distinct attachments of the first proven Bot reply without waiting for another reply', async () => {
-    const { page } = browser(header + thread(image('F1') + image('F1') + image('F2')));
+    const hidden = browser(header + thread(image('F1') + image('F1') + image('F2')));
+    const { page } = leaseInProfile(hidden, { active: 'other' }, 'own');
     await expect(waitForReply(page, target, root, deadline())).resolves.toEqual({ state: 'images', replyTs, botUserId: 'UBOT', ids: ['F1', 'F2'] });
+    expect(page.selectTab).not.toHaveBeenCalled();
   });
 
   // The exact URL and a successful tap do not prove that the live panel changed Threads.
@@ -256,6 +271,91 @@ describe('browser-only Slack thread', () => {
     await expect(result).resolves.toMatchObject({ replyTs, ids: ['F1', 'F2'] });
     expect(page.selectTab).toHaveBeenCalledExactlyOnceWith('leased-thread');
     expect(page.evaluateOnce).not.toHaveBeenCalled();
+  });
+
+  // The second waiter takes the foreground after the first click; the first panel only mounts on the next activation.
+  it('restores a hidden Thread again after an overlapping waiter takes the foreground', async () => {
+    vi.useFakeTimers();
+    const profile = { active: 'second' };
+    const first = leaseInProfile(browser(header + mainPrompt, dm), profile, 'first', () => {
+      if (first.click.mock.calls.length) setTimeout(() => {
+        if (profile.active === 'first') first.setHtml(header + thread(image('FFIRST')));
+      }, 100);
+    });
+    const secondDm = dm.replace('DTEST', 'DOTHER');
+    const secondPanel = html => (header + html).replaceAll('DTEST', 'DOTHER').replaceAll(root, otherRoot);
+    const second = leaseInProfile(browser(secondPanel(freshNoReply), secondDm), profile, 'second', () => {
+      setTimeout(() => {
+        if (profile.active === 'second') second.setHtml(secondPanel(thread(image('FSECOND'))));
+      }, 100);
+    });
+    const stop = Date.now() + 20_000;
+    const firstResult = waitForReply(first.page, target, root, stop);
+    await vi.advanceTimersByTimeAsync(350);
+    expect(first.click).toHaveBeenCalledExactlyOnceWith('reply_bar_count');
+    const results = Promise.allSettled([firstResult, waitForReply(second.page, { ...target, channelId: 'DOTHER' }, otherRoot, stop)]);
+    await vi.runAllTimersAsync();
+    expect(await results).toMatchObject([
+      { status: 'fulfilled', value: { replyTs, ids: ['FFIRST'] } },
+      { status: 'fulfilled', value: { replyTs, ids: ['FSECOND'] } },
+    ]);
+    expect(first.page.selectTab.mock.calls).toEqual([['first'], ['first']]);
+    expect(second.page.selectTab).toHaveBeenCalledExactlyOnceWith('second');
+    expect(first.click).toHaveBeenCalledExactlyOnceWith('reply_bar_count');
+    expect(second.click).not.toHaveBeenCalled();
+    for (const { page, reload } of [first, second]) {
+      expect(page.goto).not.toHaveBeenCalled();
+      expect(reload).not.toHaveBeenCalled();
+    }
+  });
+
+  // The normal 8s poll reaches the late recheck with a mounted but stale panel. Give foreground rendering a chance first.
+  it('reads a matched empty Thread after activation without spending the reply recheck reload', async () => {
+    vi.useFakeTimers();
+    const profile = { active: 'own' };
+    const { page, setHtml, click, reload } = leaseInProfile(browser(header + freshNoReply), profile, 'own', () => {
+      setTimeout(() => setHtml(header + thread()), 100);
+    });
+    const start = Date.now();
+    setTimeout(() => { profile.active = 'other'; }, 1);
+    const result = expect(waitForReply(page, target, root, start + 10_000)).resolves.toMatchObject({ replyTs, ids: ['F1', 'F2'] });
+    await vi.advanceTimersByTimeAsync(7999);
+    expect(page.selectTab).not.toHaveBeenCalled();
+    await vi.runAllTimersAsync();
+    await result;
+    expect(page.selectTab).toHaveBeenCalledExactlyOnceWith('own');
+    expect(page.evaluateOnce).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+    expect(page.goto).not.toHaveBeenCalled();
+    expect(click).not.toHaveBeenCalled();
+  });
+
+  // Losing the foreground again during each settle must neither extend the deadline nor replay the verified click.
+  it('caps repeated visibility recovery at the reply deadline without replaying the click', async () => {
+    vi.useFakeTimers();
+    const profile = { active: 'own' };
+    const loseForeground = () => { profile.active = 'other'; };
+    const activations = [];
+    const { page, click, reload } = leaseInProfile(browser(header + mainPrompt, dm), profile, 'own', () => {
+      activations.push(Date.now());
+      setTimeout(loseForeground, 100);
+    });
+    click.mockImplementation(loseForeground);
+    const stop = Date.now() + 870;
+    let timedOutAt;
+    const result = expect(waitForReply(page, target, root, stop).catch(error => {
+      timedOutAt = Date.now();
+      throw error;
+    })).rejects.toMatchObject({ hint: expect.stringContaining('did not display the verified original Thread') });
+    await vi.runAllTimersAsync();
+    await result;
+    expect(timedOutAt).toBe(stop);
+    expect(activations.length).toBeGreaterThan(1);
+    expect(activations.every(time => time < stop)).toBe(true);
+    expect(page.selectTab.mock.calls).toEqual(activations.map(() => ['own']));
+    expect(click).toHaveBeenCalledExactlyOnceWith('reply_bar_count');
+    expect(page.goto).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
   });
 
   // An empty shell alone is not a stale Thread; a reload that leaves stale rows is not replayed.

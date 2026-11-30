@@ -354,25 +354,37 @@ export async function waitForReply(page, target, messageTs, deadline) {
   let reloaded = false;
   let openedDocument;
   let oldDocument;
-  let matched = false;
   let verifiedThread = false;
   let recheckedReply = false;
   const recheckAt = stop - Math.min(REPLY_RECHECK_MS, Math.floor((stop - started) / 4));
-  let activatedStalledTab = false;
   let settleUntil = started + UI_SETTLE_MS;
-
-  while (Date.now() < stop) {
+  const readThread = async () => {
     const state = await inspect(page, { ...args, action: 'thread', openedDocument, oldDocument });
     verify(state);
+    return state;
+  };
+
+  while (Date.now() < stop) {
+    let state = await readThread();
     if (Date.now() >= stop) break;
     if (state?.state === 'images') return state;
-    matched = state?.state === 'matched';
+    // Another run can take the foreground repeatedly. Even a matched panel may be stale while hidden.
+    const activated = await activateOwnTab(page);
+    const remaining = stop - Date.now();
+    if (remaining <= 0) break;
+    if (activated) {
+      settleUntil = Math.max(settleUntil, Date.now() + UI_SETTLE_MS);
+      await delay(Math.min(UI_POLL_MS, remaining));
+      if (Date.now() >= stop) break;
+      state = await readThread();
+      if (Date.now() >= stop) break;
+      if (state?.state === 'images') return state;
+    }
+    const matched = state?.state === 'matched';
     verifiedThread ||= matched;
     if (matched && !reloaded && !recheckedReply && Date.now() >= recheckAt) {
       // A mounted Thread can stop receiving new replies. Re-read the verified route once before giving up.
       recheckedReply = true;
-      await activateOwnTab(page);
-      if (Date.now() >= stop) break;
       const result = await inspect(page, { ...args, action: 'refresh-thread' });
       verify(result);
       if (Date.now() >= stop) break;
@@ -398,8 +410,6 @@ export async function waitForReply(page, target, messageTs, deadline) {
       // A miss before navigation must not rule out a button that only appears on the Thread route.
       if (inline) attemptedInlineOpen = true;
       else attemptedRouteOpen = true;
-      await activateOwnTab(page);
-      if (Date.now() >= stop) break;
       const result = await openThreadFromMessage(page, args, state.openable);
       if (Date.now() >= stop) break;
       if (result?.state === 'images') return result;
@@ -415,17 +425,7 @@ export async function waitForReply(page, target, messageTs, deadline) {
       settleUntil = Date.now() + UI_SETTLE_MS;
       continue;
     }
-    if (!activatedStalledTab && !matched && Date.now() >= settleUntil && !state?.openable && !state?.reloadable) {
-      // Another request may have selected its own tab just as this document was loading.
-      activatedStalledTab = true;
-      if (await activateOwnTab(page)) {
-        settleUntil = Date.now() + UI_SETTLE_MS;
-        continue;
-      }
-    }
     if (!reloaded && state?.reloadable && Date.now() >= settleUntil) {
-      await activateOwnTab(page);
-      if (Date.now() >= stop) break;
       reloaded = true;
       const result = await inspect(page, { ...args, action: 'reload', openedDocument });
       verify(result);
