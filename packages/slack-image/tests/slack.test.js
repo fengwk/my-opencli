@@ -49,6 +49,7 @@ function browser(html, href = canonical) {
     querySelector: selector => wrap($(selector).get(0)),
     querySelectorAll: selector => $(selector).get().map(wrap),
     getElementById: id => wrap($('[id]').get().find(node => $(node).attr('id') === id)),
+    elementFromPoint: () => wrap($('[data-qa="message-text"]').last().get(0)),
     body: { appendChild() {} },
   };
   // A browser Location has no searchParams. Give page code only the members the real one has.
@@ -78,7 +79,7 @@ ${row('1700000000.000003', sender('UBOT', 'dot', true) + 'working')}
 ${row(replyTs, `<div data-qa="thread_compact_gutter" class="p-thread_compact_gutter_generic--adjacent"></div>${images}`)}
 ${row('1700000000.000005', sender('UBOT', 'dot', true) + image('F3'))}</div>`;
 const mainPrompt = `<div data-qa="message_pane"><div id="message-list_${root}">${sender('UME', 'me')}
-<button data-qa="reply_bar"></button></div></div>`;
+<div data-qa="reply_bar" role="presentation"><button data-qa="reply_bar_count"></button></div></div></div>`;
 const emptyPanel = '<div data-qa="threads_flexpane"><div id="loading"></div></div>';
 const stalePanel = thread(image('FWRONG')).replaceAll(root, otherRoot);
 const freshNoReply = `<div data-qa="threads_flexpane">${row(root, sender('UME', 'me'))}</div>`;
@@ -118,25 +119,59 @@ describe('browser-only Slack thread', () => {
     const result = waitForReply(page, target, root, Date.now() + 20_000);
     await vi.runAllTimersAsync();
     await expect(result).resolves.toMatchObject({ replyTs, ids: ['F1', 'F2'] });
-    expect(click).toHaveBeenCalledExactlyOnceWith('reply_bar');
+    expect(click).toHaveBeenCalledExactlyOnceWith('reply_bar_count');
     expect(reload).toHaveBeenCalledExactlyOnceWith(canonical);
     expect(page.evaluateOnce).toHaveBeenCalledTimes(2);
     expect(page.goto).not.toHaveBeenCalled();
   });
 
-  // The workspace permalink must verify its landing DM before the shared wait starts canonical recovery.
-  it('navigates once from the verified plain DM, then recovers an empty Thread panel after one failed tap', async () => {
+  // Clicking the verified row can open the new panel without changing Slack's URL.
+  it('opens the original message from the DM and reads its images without navigating or refreshing', async () => {
+    vi.useFakeTimers();
+    const { page, location, setHtml, click, reload } = browser(header + mainPrompt + stalePanel, dm);
+    click.mockImplementationOnce(() => setTimeout(() => setHtml(header + mainPrompt + thread()), 5000));
+    const result = expect(waitForReply(page, target, root, Date.now() + 20_000)).resolves.toMatchObject({ ids: ['F1', 'F2'] });
+    await vi.runAllTimersAsync();
+    await result;
+    await expect(downloadReplyFile(page, target, root, replyTs, 'F1', deadline())).resolves.toMatchObject({ name: 'image.png' });
+    expect(location.href).toBe(dm);
+    expect(click).toHaveBeenCalledExactlyOnceWith('reply_bar_count');
+    expect(page.goto).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  // A new prompt has no reply count; hover only its row to expose Slack's Thread button.
+  it('opens a message without replies through its own hover toolbar', async () => {
+    const freshRoot = `<div data-qa="message-text">asset</div>`;
+    const { page, setHtml, click, reload } = browser(header + mainPrompt.replace(/<div data-qa="reply_bar".*?<\/div>/, freshRoot), dm);
+    page.cdp.mockImplementationOnce(() => {
+      setHtml(header + mainPrompt.replace(/<div data-qa="reply_bar".*?<\/div>/, `${freshRoot}<button data-qa="start_thread"></button>`));
+    });
+    click.mockImplementationOnce(() => setHtml(header + thread()));
+    await expect(waitForReply(page, target, root, deadline())).resolves.toMatchObject({ ids: ['F1', 'F2'] });
+    expect(page.cdp).toHaveBeenCalledExactlyOnceWith('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 50, y: 80 });
+    expect(click).toHaveBeenCalledExactlyOnceWith('start_thread');
+    expect(page.goto).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  // If clicking the original row does not switch the panel, navigate once before the bounded recovery.
+  it('falls back to the canonical URL after one failed tap to the original message', async () => {
     vi.useFakeTimers();
     const reference = parseMessageLink(link);
-    const { page, location, setHtml, click, reload } = browser(header + mainPrompt + emptyPanel, dm);
+    const { page, location, setHtml, click, reload } = browser(header + mainPrompt + stalePanel, dm);
     page.goto.mockImplementationOnce(async () => { location.href = dm; });
     const verified = await openLinkedDm(page, reference, deadline());
+    page.goto.mockImplementationOnce(async () => {
+      expect(click).toHaveBeenCalledExactlyOnceWith('reply_bar_count');
+      location.href = canonical;
+    });
     reload.mockImplementationOnce(() => setHtml(header + thread()));
     const result = waitForReply(page, verified, root, Date.now() + 20_000);
     await vi.runAllTimersAsync();
     await expect(result).resolves.toMatchObject({ ids: ['F1', 'F2'] });
     expect(page.goto.mock.calls).toEqual([[reference.url], [canonical]]);
-    expect(click).toHaveBeenCalledExactlyOnceWith('reply_bar');
+    expect(click).toHaveBeenCalledExactlyOnceWith('reply_bar_count');
     expect(reload).toHaveBeenCalledExactlyOnceWith(canonical);
   });
 
@@ -248,8 +283,10 @@ describe('browser-only Slack thread', () => {
     await expect(waitForReply(page, target, root, deadline())).rejects.toThrow(/logged into this Chrome profile/i);
   });
 
-  const otherMessage = `<div id="message-list_1700000000.000000" data-qa="virtual-list-item">${sender('UOTHER', 'someone')}<p data-qa="message-text">请求编号 my-id test</p></div>`;
-  const ownMessage = `<div id="message-list_${root}" data-qa="virtual-list-item">${sender('UME', 'me')}<p data-qa="message-text">请求编号 my-id test</p><a class="c-timestamp" href="${link}"></a></div>`;
+  const heading = '资产编号（编号仅用于标识和检索资产，与生成内容无关） 11111111-2222-4333-8444-555555555555';
+  const content = `${heading}\n\n---\n\ntest`;
+  const otherMessage = `<div id="message-list_1700000000.000000" data-qa="virtual-list-item">${sender('UOTHER', 'someone')}<p data-qa="message-text">${content}</p></div>`;
+  const ownMessage = `<div id="message-list_${root}" data-qa="virtual-list-item">${sender('UME', 'me')}<p data-qa="message-text">${content}</p><a class="c-timestamp" href="${link}"></a></div>`;
   const history = rows => `${header}<div data-qa="message_pane">${rows}</div>`;
 
   // Slow live history should be given the first window, and another sender's message does not count.
@@ -258,7 +295,7 @@ describe('browser-only Slack thread', () => {
     const { page, setHtml, reload } = browser(history(otherMessage), dm);
     const started = Date.now();
     setTimeout(() => setHtml(history(otherMessage + ownMessage)), 29_000);
-    const check = expect(confirmBrowserSend(page, target, 'my-id', started + 60_000)).resolves.toEqual({ messageTs: root, link });
+    const check = expect(confirmBrowserSend(page, target, heading, started + 60_000)).resolves.toEqual({ messageTs: root, link });
     await vi.runAllTimersAsync();
     await check;
     expect(Date.now() - started).toBe(29_000);
@@ -280,7 +317,7 @@ describe('browser-only Slack thread', () => {
     page.selectTab = vi.fn();
     reload.mockImplementationOnce(() => setTimeout(() => setHtml(rows), 27_000));
     const started = Date.now();
-    const result = confirmBrowserSend(page, target, 'my-id', started + 90_000);
+    const result = confirmBrowserSend(page, target, heading, started + 90_000);
     const check = confirmed ? expect(result).resolves.toEqual({ messageTs: root, link }) :
       expect(result).rejects.toMatchObject({ hint: 'The send result is unknown.' });
     await vi.advanceTimersByTimeAsync(29_999);
@@ -306,7 +343,7 @@ describe('browser-only Slack thread', () => {
     vi.useFakeTimers();
     const { page, reload } = browser(history(''), dm);
     const started = Date.now();
-    const check = expect(confirmBrowserSend(page, target, 'my-id', started + budget)).rejects.toMatchObject({
+    const check = expect(confirmBrowserSend(page, target, heading, started + budget)).rejects.toMatchObject({
       hint: 'The send result is unknown.',
     });
     await vi.runAllTimersAsync();
@@ -325,7 +362,7 @@ describe('browser-only Slack thread', () => {
       setHtml(history(ownMessage));
       return evaluate(js);
     });
-    const check = expect(confirmBrowserSend(page, target, 'my-id', Date.now() + 60_000)).resolves.toEqual({ messageTs: root, link });
+    const check = expect(confirmBrowserSend(page, target, heading, Date.now() + 60_000)).resolves.toEqual({ messageTs: root, link });
     await vi.runAllTimersAsync();
     await check;
     expect(page.evaluateOnce).toHaveBeenCalledOnce();
@@ -343,7 +380,7 @@ describe('browser-only Slack thread', () => {
       else setHtml(history('').replace('TTEST-UME', 'TTEST-UOTHER'));
       return result;
     });
-    const check = expect(confirmBrowserSend(page, target, 'my-id', Date.now() + 60_000)).rejects.toThrow(/changed the workspace, account, or Bot DM/);
+    const check = expect(confirmBrowserSend(page, target, heading, Date.now() + 60_000)).rejects.toThrow(/changed the workspace, account, or Bot DM/);
     await vi.runAllTimersAsync();
     await check;
     expect(page.evaluateOnce).toHaveBeenCalledOnce();
@@ -356,7 +393,7 @@ describe('browser-only Slack thread', () => {
     ['duplicate request', history(ownMessage + ownMessage.replace(root, otherRoot)), /More than one Slack message/],
   ])('rejects a %s without attempting a reload', async (_description, html, error) => {
     const { page } = browser(html, dm);
-    await expect(confirmBrowserSend(page, target, 'my-id', deadline())).rejects.toThrow(error);
+    await expect(confirmBrowserSend(page, target, heading, deadline())).rejects.toThrow(error);
     expect(page.evaluateOnce).not.toHaveBeenCalled();
   });
 

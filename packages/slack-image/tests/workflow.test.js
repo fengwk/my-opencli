@@ -35,14 +35,15 @@ it('uses ephemeral leases and keeps concurrent DMs and read-only recovery on the
   sendPrompt.mockResolvedValue('unknown'); // Confirmation must not send again if the click acknowledgement is lost.
   const other = { ...target, channelId: 'DOTHER', botName: 'other' };
   openBotDm.mockImplementation(async (_page, bot) => bot === 'other' ? other : target);
-  confirmBrowserSend.mockImplementation(async (_page, dm, id) => ({ messageTs: id, link: `https://team.slack.com/archives/${dm.channelId}/${id}` }));
+  confirmBrowserSend.mockImplementation(async (_page, dm, heading) => ({ messageTs: heading, link: `https://team.slack.com/archives/${dm.channelId}/${heading}` }));
   const a = chrome(), b = chrome(), c = chrome();
   await Promise.all([generateImages(a, options), generateImages(b, { ...options, bot: 'other' }), recoverImages(c, ref, options)]);
-  const ids = confirmBrowserSend.mock.calls.map(([, , id]) => id);
-  expect(new Set(ids).size).toBe(2);
-  for (const [page, _target, id] of confirmBrowserSend.mock.calls) {
-    expect(sendPrompt.mock.calls.find(([sent]) => sent === page)[1].prompt).toContain(id);
-    expect(waitForReply.mock.calls.find(([waiting]) => waiting === page)[2]).toBe(id);
+  const headings = confirmBrowserSend.mock.calls.map(([, , heading]) => heading);
+  expect(new Set(headings).size).toBe(2);
+  for (const [page, _target, heading] of confirmBrowserSend.mock.calls) {
+    expect(heading).toMatch(/^资产编号（编号仅用于标识和检索资产，与生成内容无关） [a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/);
+    expect(sendPrompt.mock.calls.find(([sent]) => sent === page)[1].prompt).toBe(`${heading}\n\n---\n\na cat`);
+    expect(waitForReply.mock.calls.find(([waiting]) => waiting === page)[2]).toBe(heading);
   }
   expect(sendPrompt).toHaveBeenCalledTimes(2);
   expect(sendPrompt).toHaveBeenCalledWith(a, expect.objectContaining({ identity: target }));
@@ -59,7 +60,7 @@ it('does not send again without confirmation', async () => {
   sendPrompt.mockResolvedValue('unknown');
   confirmBrowserSend.mockRejectedValue(new Error('pending'));
   await expect(generateImages(page, options)).rejects.toMatchObject({
-    hint: expect.stringMatching(/Look for request [0-9a-f-]{36} in .* Do not resend blindly\./),
+    hint: expect.stringMatching(/Look for asset [0-9a-f-]{36} in .* Do not resend blindly\./),
   });
   expect(sendPrompt).toHaveBeenCalledOnce();
   expect(waitForReply).not.toHaveBeenCalled();

@@ -38,8 +38,9 @@ async function collectResult(page, target, { messageTs, link }, destination, dea
 export async function generateImages(page, options) {
   requireBrowser(page);
   const deadline = Date.now() + options.timeout * 1000;
-  const requestId = randomUUID();
-  const prompt = `请求编号 ${requestId} 仅用于关联消息，不要画进图片。\n\n${options.prompt}`;
+  const assetId = randomUUID();
+  const heading = `资产编号（编号仅用于标识和检索资产，与生成内容无关） ${assetId}`;
+  const prompt = `${heading}\n\n---\n\n${options.prompt}`;
   if (Buffer.byteLength(prompt, 'utf8') > 40_000) throw new ArgumentError('Prompt plus request metadata exceeds 40,000 UTF-8 bytes.');
   const uploads = await prepareUploads(options.paths);
   const destination = await prepareDestination(options.op);
@@ -50,9 +51,9 @@ export async function generateImages(page, options) {
   try {
     await sendPrompt(page, { url, identity: target, prompt, uploads, deadline: Math.min(deadline, Date.now() + 65_000) });
     // A missing click acknowledgement can still mean it posted. Check the assigned tab; never click again.
-    reference = await confirmBrowserSend(page, target, requestId, deadline);
+    reference = await confirmBrowserSend(page, target, heading, deadline);
   } catch (error) {
-    throw withHint(error, `Look for request ${requestId} in ${url}. If sent, copy the original prompt link and use slack-image wait. Do not resend blindly.`);
+    throw withHint(error, `Look for asset ${assetId} in ${url}. If sent, copy the original prompt link and use slack-image wait. Do not resend blindly.`);
   }
   return collectResult(page, target, reference, destination, deadline);
 }

@@ -14,6 +14,8 @@ const REPLY_RECHECK_MS = 30_000;
 const POLL_MS = 8000;
 const UI_SETTLE_MS = 3000;
 const UI_POLL_MS = 350;
+const THREAD_TOOLBAR_MS = 1500;
+const INLINE_THREAD_SETTLE_MS = 8000;
 
 function slackUrl(input) {
   try {
@@ -58,7 +60,7 @@ function threadRoute(target, ts) {
 }
 
 // Runs only in the selected browser tab. Reads visible Slack UI, never credentials or app internals.
-function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fileId, url, stop, openedDocument, oldDocument }) {
+function slackUi({ action, expected, selector, heading, messageTs, replyTs, fileId, url, stop, openedDocument, oldDocument }) {
   const qa = (root, name) => root.querySelector(`[data-qa="${name}"]`);
   const all = (root, query) => [...root.querySelectorAll(query)];
   const nameKey = text => (text ?? '').trim().replace(/^@/, '').toLowerCase();
@@ -97,7 +99,8 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
   if (channelId !== expected.channelId || teamId !== expected.teamId || userId !== expected.userId ||
     (botName && nameKey(botName) !== nameKey(expected.botName))) return { state: 'mismatch' };
   if (!appTab || !botName) return { state: 'loading' };
-  if (url && location.href !== url) return { state: 'route' };
+  const atRoute = location.href === url;
+  if (action === 'refresh-confirm' && !atRoute) return { state: 'route' };
   if (oldDocument !== undefined && performance.timeOrigin === oldDocument) return { state: 'loading' };
   const reload = (stillSafe = () => true) => {
     const documentOrigin = performance.timeOrigin;
@@ -114,8 +117,10 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
   const authorId = el => el?.getAttribute('data-message-sender');
   if (action === 'confirm' || action === 'refresh-confirm') {
     const roots = pane ? all(pane, '[data-qa="virtual-list-item"][id^="message-list_"]').filter(row => {
-      const text = qa(row, 'message-text')?.textContent.trim();
-      return authorId(sender(row)) === userId && tsPattern.test(row.id.slice('message-list_'.length)) && text?.startsWith(`请求编号 ${requestId} `);
+      const body = qa(row, 'message-text');
+      const text = (body?.innerText ?? body?.textContent ?? '').trim();
+      return authorId(sender(row)) === userId && tsPattern.test(row.id.slice('message-list_'.length)) &&
+        text.startsWith(heading) && /^(?:\s|---|$)/.test(text.slice(heading.length));
     }) : [];
     if (roots.length > 1) return { state: 'ambiguous' };
     if (!roots.length) {
@@ -134,21 +139,32 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
     const primaryRoot = document.getElementById(rowId(messageTs));
     const primaryAuthor = primaryRoot && pane?.contains(primaryRoot) && authorId(sender(primaryRoot));
     if (primaryAuthor && primaryAuthor !== userId) return { state: 'wrong-author' };
-    const button = primaryAuthor === userId ? qa(primaryRoot, 'reply_bar') : null;
-    const openable = !!visible(button);
-    const stale = rows.some(row => /^D[A-Z0-9]+-\d{1,16}\.\d{6}-thread-list-Thread_\d{1,16}\.\d{6}$/.test(row.id) && !row.id.startsWith(prefix));
-    const reloadable = stale || (openedDocument !== undefined && openedDocument === performance.timeOrigin);
-    if (action === 'open' && openable && Date.now() < stop) {
+    const ownRoot = primaryAuthor === userId;
+    const button = ownRoot && ['reply_bar_count', 'start_thread'].map(name => primaryRoot.querySelector(`button[data-qa="${name}"]`))
+      .find(control => visible(control) && !control.disabled && control.getAttribute('aria-disabled') !== 'true');
+    if (action === 'open' && button && Date.now() < stop) {
       button.click();
       return { state: 'opened', documentOrigin: performance.timeOrigin };
     }
+    if (action === 'locate-thread' && ownRoot && Date.now() < stop) {
+      const body = qa(primaryRoot, 'message-text') ?? primaryRoot;
+      if (visible(body)) {
+        body.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
+        const rect = body.getBoundingClientRect();
+        const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+        const hit = document.elementFromPoint(x, y);
+        if (hit && primaryRoot.contains(hit)) return { state: 'thread-point', x, y };
+      }
+    }
+    const stale = rows.some(row => /^D[A-Z0-9]+-\d{1,16}\.\d{6}-thread-list-Thread_\d{1,16}\.\d{6}$/.test(row.id) && !row.id.startsWith(prefix));
+    const reloadable = atRoute && (stale || (openedDocument !== undefined && openedDocument === performance.timeOrigin));
     if (action === 'reload' && reloadable && Date.now() < stop) return reload();
-    return { state: stale ? 'stale' : 'missing', openable, reloadable };
+    return { state: !atRoute ? 'route' : stale ? 'stale' : 'missing', openable: !!button, hoverable: ownRoot, reloadable };
   }
   const rootAuthor = authorId(sender(root));
   if (!rootAuthor) return { state: 'loading' };
   if (rootAuthor !== userId) return { state: 'wrong-author' };
-  if (action === 'open' || action === 'reload') return { state: 'matched' };
+  if (action === 'open' || action === 'reload' || action === 'locate-thread') return { state: 'matched' };
   let author;
   // Compact replies omit the author only in adjacent rows of the same sender group.
   for (const row of rows) {
@@ -182,13 +198,13 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
     if (links.length !== 1) return { state: 'no-download' };
     return { state: 'download-ready', url: links[0].href };
   }
-  if (action === 'refresh-thread' && Date.now() < stop) return reload();
+  if (action === 'refresh-thread' && Date.now() < stop) return atRoute ? reload() : { state: 'route' };
   return { state: 'matched' };
 }
 
 async function inspect(page, args) {
   const js = `(${slackUi})(${JSON.stringify(args)})`;
-  return ['open', 'reload', 'locate-file', 'refresh-confirm', 'refresh-thread'].includes(args.action) ? page.evaluateOnce(js) : page.evaluate(js);
+  return ['open', 'reload', 'locate-thread', 'locate-file', 'refresh-confirm', 'refresh-thread'].includes(args.action) ? page.evaluateOnce(js) : page.evaluate(js);
 }
 
 function verify(state) {
@@ -265,9 +281,9 @@ export function conversationUrl(target) {
   return dmUrl(target.teamId, target.channelId);
 }
 
-export async function confirmBrowserSend(page, target, requestId, deadline) {
+export async function confirmBrowserSend(page, target, heading, deadline) {
   const read = async args => {
-    const state = await inspect(page, { action: 'confirm', expected: target, requestId, ...args });
+    const state = await inspect(page, { action: 'confirm', expected: target, heading, ...args });
     verify(state);
     if (state?.state === 'ambiguous') throw new CommandExecutionError('More than one Slack message matches this request. Do not resend.');
     return state;
@@ -307,6 +323,26 @@ export async function openLinkedDm(page, reference, deadline) {
     { teamId: reference.teamId, channelId: reference.channelId });
 }
 
+async function openThreadFromMessage(page, args, openable) {
+  if (!openable) {
+    const point = await inspect(page, { ...args, action: 'locate-thread' });
+    verify(point);
+    if (point?.state !== 'thread-point' || Date.now() >= args.stop) return point;
+    // Hover only this message: Slack mounts its Thread button on hover when there are no replies yet.
+    await page.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y });
+    const ready = await until(Math.min(args.stop, Date.now() + THREAD_TOOLBAR_MS), UI_POLL_MS, async () => {
+      const state = await inspect(page, { ...args, action: 'thread' });
+      verify(state);
+      return state?.openable || state?.state === 'matched' || state?.state === 'images' ? state : null;
+    });
+    if (!ready?.openable) return ready;
+  }
+  if (Date.now() >= args.stop) return null;
+  const result = await inspect(page, { ...args, action: 'open' });
+  verify(result);
+  return result;
+}
+
 export async function waitForReply(page, target, messageTs, deadline) {
   const started = Date.now();
   const stop = Math.min(deadline, started + REPLY_MS);
@@ -331,7 +367,7 @@ export async function waitForReply(page, target, messageTs, deadline) {
     if (state?.state === 'images') return state;
     matched = state?.state === 'matched';
     verifiedThread ||= matched;
-    if (matched && !recheckedReply && Date.now() >= recheckAt) {
+    if (matched && !reloaded && !recheckedReply && Date.now() >= recheckAt) {
       // A mounted Thread can stop receiving new replies. Re-read the verified route once before giving up.
       recheckedReply = true;
       await activateOwnTab(page);
@@ -341,13 +377,34 @@ export async function waitForReply(page, target, messageTs, deadline) {
       if (Date.now() >= stop) break;
       if (result?.state === 'images') return result;
       if (result?.state === 'reloading') {
+        reloaded = true;
         oldDocument = result.documentOrigin;
         settleUntil = Date.now() + UI_SETTLE_MS;
         continue;
       }
+      if (result?.state === 'route' && !navigated) {
+        // Slack can open a verified panel without updating the URL. Use the permalink only for recovery.
+        navigated = true;
+        await goto(page, url);
+        settleUntil = Date.now() + UI_SETTLE_MS;
+        continue;
+      }
     }
-    if (state?.state === 'route' && !navigated && !reloaded) {
-      // A workspace permalink redirect (or a fresh send) can leave us on the plain DM.
+    const inline = state?.state === 'route' && !navigated && !reloaded;
+    if (!tapped && !reloaded && (inline || Date.now() >= settleUntil) && (state?.openable || (inline && state?.hoverable))) {
+      tapped = true;
+      await activateOwnTab(page);
+      if (Date.now() >= stop) break;
+      const result = await openThreadFromMessage(page, args, state.openable);
+      if (Date.now() >= stop) break;
+      if (result?.state === 'images') return result;
+      if (result?.state === 'opened') {
+        openedDocument = result.documentOrigin;
+        settleUntil = Date.now() + (inline ? INLINE_THREAD_SETTLE_MS : UI_SETTLE_MS);
+      }
+      continue;
+    }
+    if (inline && (openedDocument === undefined || Date.now() >= settleUntil)) {
       navigated = true;
       await goto(page, url);
       settleUntil = Date.now() + UI_SETTLE_MS;
@@ -361,21 +418,16 @@ export async function waitForReply(page, target, messageTs, deadline) {
         continue;
       }
     }
-    if (!reloaded && Date.now() >= settleUntil) {
-      const action = !tapped && state?.openable ? 'open' : state?.reloadable ? 'reload' : null;
-      if (action) {
-        await activateOwnTab(page);
-        if (Date.now() >= stop) break;
-        if (action === 'open') tapped = true;
-        else reloaded = true;
-        const result = await inspect(page, { ...args, action, openedDocument });
-        verify(result);
-        if (result?.state === 'opened') openedDocument = result.documentOrigin;
-        // Do not trust rows from the document that is still waiting to unload.
-        if (result?.state === 'reloading') oldDocument = result.documentOrigin;
-        settleUntil = Date.now() + UI_SETTLE_MS;
-        continue;
-      }
+    if (!reloaded && state?.reloadable && Date.now() >= settleUntil) {
+      await activateOwnTab(page);
+      if (Date.now() >= stop) break;
+      reloaded = true;
+      const result = await inspect(page, { ...args, action: 'reload', openedDocument });
+      verify(result);
+      // Do not trust rows from the document that is still waiting to unload.
+      if (result?.state === 'reloading') oldDocument = result.documentOrigin;
+      settleUntil = Date.now() + UI_SETTLE_MS;
+      continue;
     }
     const now = Date.now();
     const interval = !matched && now < settleUntil ? Math.min(UI_POLL_MS, settleUntil - now) : POLL_MS;
