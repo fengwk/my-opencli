@@ -94,7 +94,8 @@ function syntheticPage() {
       state.hydrate = null;
     }
     return runInNewContext(js, {
-      document, location, URL, getComputedStyle: () => ({ visibility: 'visible' }), setTimeout: run => run(),
+      document, location, URL, getComputedStyle: () => ({ visibility: 'visible' }),
+      setTimeout: run => { state.beforeTimer?.(); run(); },
       performance: { get timeOrigin() { return state.timeOrigin; } },
       Date: { now: () => state.now ?? Date.now() },
     });
@@ -302,6 +303,29 @@ describe('Slack DM composer', () => {
     expect(state.reloads).toBe(1);
     expect(state.clicks).toBe(0);
     expect(actions(page, 'send')).toHaveLength(0);
+  });
+
+  // A navigation before or just after the one-shot reload request must leave the new page alone.
+  it.each(['before scheduling', 'after scheduling'])('does not reload if the route changes %s', async when => {
+    const { page, state } = syntheticPage();
+    state.sendBlocked = true;
+    const leaveDm = () => { state.href = `${url}4`; };
+    if (when === 'before scheduling') state.onType = leaveDm;
+    else state.beforeTimer = leaveDm;
+    await expect(sendPrompt(page, options())).rejects.toThrow(/verify the expected|timed out/);
+    expect(state.href).toBe(`${url}4`);
+    expect(state.reloads).toBe(0);
+    expect(state.typed).toHaveLength(1);
+    expect(actions(page, 'send')).toHaveLength(0);
+  });
+
+  // If the overall budget is gone, there is no time to reload and prepare again.
+  it('does not schedule a retry after the overall deadline', async () => {
+    const { page, state } = syntheticPage();
+    state.editorCount = 0;
+    await expect(sendPrompt(page, { ...options(), deadline: Date.now() + 1_000 })).rejects.toBeInstanceOf(TimeoutError);
+    expect(page.evaluateOnce).not.toHaveBeenCalled();
+    expect(state.reloads).toBe(0);
   });
 
   // A lost lease is not something a reload can fix, and another session may own the tab.

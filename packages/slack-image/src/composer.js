@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { setTimeout } from 'node:timers/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { AuthRequiredError, CommandExecutionError, SessionBusyError, SessionLeaseRevokedError, SessionRecoveringError, TimeoutError } from '@jackwener/opencli/errors';
 
 // Each run owns its tab lease, but Slack syncs drafts across tabs for the same account and DM.
@@ -58,6 +58,19 @@ function composerTask({ action, url, avatarPrefix, deadline, prompt, names, mark
     const files = gallery.map(file => file.firstElementChild?.getAttribute('aria-label') || null);
     const inputs = [...container.querySelectorAll('input[data-qa="file_upload"][type="file"]')];
     return { editor, gallery, sends, enabledSends, files, inputs, text: editor.innerText };
+  }
+
+  if (action === 'reload') {
+    // The composer itself may be missing, but never reload another route or a known changed account.
+    function canReload() {
+      const state = inspect();
+      return typeof state !== 'string' || state === 'wait:composer';
+    }
+    if (!canReload()) return null;
+    const origin = performance.timeOrigin;
+    // Acknowledge before unloading and check again in case the page changed meanwhile.
+    setTimeout(() => { if (performance.timeOrigin === origin && canReload()) location.reload(); }, 0);
+    return origin;
   }
 
   const state = inspect();
@@ -169,7 +182,7 @@ async function run(page, action, context, props) {
 
 async function pause(deadline, ms = POLL_MS) {
   const remaining = deadline - Date.now();
-  if (remaining > 0) await setTimeout(Math.min(ms, remaining));
+  if (remaining > 0) await delay(Math.min(ms, remaining));
 }
 
 // Read the composer once Slack shows it.
@@ -294,15 +307,18 @@ async function prepare(page, context, { prompt, uploads, deadline }) {
 
 // A full document reload: goto() on the current URL is skipped by the host, and nothing has been clicked yet.
 async function reload(page, context) {
-  const until = Math.min(context.deadline, Date.now() + RELOAD_MS);
   const started = Date.now();
+  const until = Math.min(context.deadline, started + RELOAD_MS);
+  if (started >= until) return false;
   try {
-    const before = await page.evaluate('performance.timeOrigin');
-    await page.evaluateOnce('(() => { setTimeout(() => location.reload(), 0); return "scheduled"; })()');
+    const before = await task(page, 'reload', { ...context, deadline: until });
+    if (!Number.isFinite(before)) return false;
     while (Date.now() < until) {
       await pause(until);
       try {
-        if (await page.evaluate('performance.timeOrigin') !== before) return;
+        const { href, origin } = await page.evaluate('({ href: location.href, origin: performance.timeOrigin })');
+        if (href !== context.url) return false;
+        if (origin !== before) return true;
       } catch (error) {
         preserveLeaseError(error); // Otherwise the document is still navigating.
       }
@@ -338,7 +354,7 @@ export async function sendPrompt(page, { url, identity, prompt, uploads = [], de
     } catch (error) {
       // Nothing is clicked while preparing. Like jimeng-agent, reload once and prepare again before giving up.
       if (attempt > 0 || error instanceof DraftChangedError || !(error instanceof CommandExecutionError || error instanceof TimeoutError)) throw error;
-      await reload(page, context);
+      if (!(await reload(page, context))) throw error;
     }
   }
 
