@@ -1,5 +1,5 @@
 import { readBrowserImage } from './browser-file.js';
-import { activateOwnTab, confirmationPage } from './browser-tab.js';
+import { activateOwnTab } from './browser-tab.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 
@@ -7,8 +7,7 @@ const APP = 'https://app.slack.com';
 const DM_PATH = /^\/client\/(T[A-Z0-9]+)\/(D[A-Z0-9]+)\/?$/;
 const TS = /^\d{1,16}\.\d{6}$/;
 const ROUTE_MS = 20_000;
-const LIVE_CONFIRM_MS = 8_000;
-const PROBE_CONFIRM_MS = 24_000;
+const CONFIRM_PHASE_MS = 15_000;
 const CONFIRM_POLL_MS = 500;
 const REPLY_MS = 300_000;
 const REPLY_RECHECK_MS = 30_000;
@@ -73,15 +72,17 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
     query.getAll('thread_ts').some(ts => ts !== messageTs) ||
     query.getAll('cid').some(id => id !== expected.channelId))) return { state: 'mismatch' };
   if (url && !channelId) return { state: 'loading' };
-  const avatars = all(document, '[data-qa="user-button"] img').filter(visible);
-  let userId;
-  if (avatars.length === 1) {
+  const currentUser = () => {
+    const avatars = all(document, '[data-qa="user-button"] img').filter(visible);
+    if (avatars.length !== 1) return undefined;
     try {
       const avatar = new URL(avatars[0].getAttribute('src'));
       const identity = avatar.pathname.match(/^\/(T[A-Z0-9]+)-([UW][A-Z0-9]+)-/);
-      if (avatar.origin === 'https://ca.slack-edge.com' && identity?.[1] === teamId) userId = identity[2];
+      if (avatar.origin === 'https://ca.slack-edge.com' && identity?.[1] === teamId) return identity[2];
     } catch { /* The user's avatar has not loaded yet. */ }
-  }
+    return undefined;
+  };
+  const userId = currentUser();
   if (!userId) return { state: 'loading' };
   const headers = all(document, '[data-qa="view_header"] [data-qa="channel_name"]').filter(visible);
   const botName = headers.length === 1 ? headers[0].textContent.trim() : '';
@@ -98,10 +99,13 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
   if (!appTab || !botName) return { state: 'loading' };
   if (url && location.href !== url) return { state: 'route' };
   if (oldDocument !== undefined && performance.timeOrigin === oldDocument) return { state: 'loading' };
-  const reload = () => {
-    // Acknowledge before unloading, and recheck the exact route when the scheduled action runs.
-    setTimeout(() => { if (location.href === url && Date.now() < stop) location.reload(); }, 0);
-    return { state: 'reloading', documentOrigin: performance.timeOrigin };
+  const reload = (stillSafe = () => true) => {
+    const documentOrigin = performance.timeOrigin;
+    // Acknowledge before unloading, and recheck the exact document and route before acting.
+    setTimeout(() => {
+      if (performance.timeOrigin === documentOrigin && location.href === url && Date.now() < stop && stillSafe()) location.reload();
+    }, 0);
+    return { state: 'reloading', documentOrigin };
   };
   const pane = qa(document, 'message_pane');
   const rowId = ts => `message-list_${ts}`;
@@ -109,13 +113,15 @@ function slackUi({ action, expected, selector, requestId, messageTs, replyTs, fi
   const sender = row => qa(row, 'message_sender_name');
   const authorId = el => el?.getAttribute('data-message-sender');
   if (action === 'confirm' || action === 'refresh-confirm') {
-    if (!pane) return { state: 'loading' };
-    const roots = all(pane, '[data-qa="virtual-list-item"][id^="message-list_"]').filter(row => {
+    const roots = pane ? all(pane, '[data-qa="virtual-list-item"][id^="message-list_"]').filter(row => {
       const text = qa(row, 'message-text')?.textContent.trim();
       return authorId(sender(row)) === userId && tsPattern.test(row.id.slice('message-list_'.length)) && text?.startsWith(`请求编号 ${requestId} `);
-    });
+    }) : [];
     if (roots.length > 1) return { state: 'ambiguous' };
-    if (!roots.length) return action === 'refresh-confirm' && Date.now() < stop ? reload() : { state: 'pending' };
+    if (!roots.length) {
+      if (action === 'refresh-confirm' && Date.now() < stop) return reload(() => currentUser() === userId);
+      return { state: pane ? 'pending' : 'loading' };
+    }
     const root = roots[0];
     return { state: 'confirmed', ts: root.id.slice('message-list_'.length), permalink: root.querySelector('a.c-timestamp')?.href ?? null };
   }
@@ -260,63 +266,29 @@ export function conversationUrl(target) {
 }
 
 export async function confirmBrowserSend(page, target, requestId, deadline) {
-  const read = async (source, args) => {
-    const state = await inspect(source, { action: 'confirm', expected: target, requestId, ...args });
+  const read = async args => {
+    const state = await inspect(page, { action: 'confirm', expected: target, requestId, ...args });
     verify(state);
     if (state?.state === 'ambiguous') throw new CommandExecutionError('More than one Slack message matches this request. Do not resend.');
     return state;
   };
-  let result = await until(Math.min(deadline, Date.now() + LIVE_CONFIRM_MS), CONFIRM_POLL_MS, async () => {
-    const state = await read(page);
+  const phaseEnd = () => Math.min(deadline, Date.now() + CONFIRM_PHASE_MS);
+  const find = (stop, oldDocument) => until(stop, CONFIRM_POLL_MS, async () => {
+    const state = await read({ oldDocument });
     return state?.state === 'confirmed' ? state : null;
   });
-  let sawHistory = false;
-  let openedProbe = false;
+  let result = await find(phaseEnd());
   if (!result && Date.now() < deadline) {
-    // A stale sending tab might never render its new message. Never navigate or reload it here.
-    const probe = confirmationPage(page);
-    try {
-      const url = conversationUrl(target);
-      await goto(probe, url);
-      openedProbe = true;
-      // Browser Bridge navigation can take about 15s. Give the probe its own DOM budget after it lands.
-      const started = Date.now();
-      const stop = Math.min(deadline, started + PROBE_CONFIRM_MS);
-      let refreshAt = started + UI_SETTLE_MS;
-      let checkedVisibility = false;
-      let triedRefresh = false;
-      let oldDocument;
-      result = await until(stop, CONFIRM_POLL_MS, async () => {
-        const state = await read(probe, { oldDocument });
-        if (state?.state === 'confirmed') return state;
-        sawHistory ||= state?.state === 'pending';
-        if (Date.now() < refreshAt || Date.now() >= stop) return null;
-        if (!checkedVisibility) {
-          checkedVisibility = true;
-          // Another lease may have taken the foreground since goto(). Only activate this probe.
-          if (await activateOwnTab(probe)) {
-            refreshAt = Date.now() + UI_SETTLE_MS;
-            return null;
-          }
-        }
-        if (state?.state === 'pending' && !triedRefresh && Date.now() + UI_SETTLE_MS < stop) {
-          // A warm tab can hold old history. Recheck for the message in the same task that refreshes.
-          triedRefresh = true;
-          const refreshed = await read(probe, { action: 'refresh-confirm', url, stop });
-          if (refreshed?.state === 'confirmed') return refreshed;
-          oldDocument = refreshed?.documentOrigin;
-        }
-        return null;
-      });
-    } finally {
-      await probe.closeWindow().catch(() => {});
+    await activateOwnTab(page);
+    const stop = phaseEnd();
+    if (Date.now() < stop) {
+      // Recheck and reload the verified sending tab in one browser task. Never click Send again.
+      const state = await read({ action: 'refresh-confirm', url: conversationUrl(target), stop });
+      if (state?.state === 'confirmed' && Date.now() < stop) result = state;
+      else result = await find(stop, state?.documentOrigin);
     }
   }
-  if (!result) {
-    const hint = sawHistory ? 'The verification tab opened the DM but did not show a matching message.' : openedProbe
-      ? 'The verification tab did not show the DM message pane before the deadline.' : 'The command deadline expired before a separate verification tab could check the DM.';
-    throw new CommandExecutionError('Could not confirm the sent message. Check the Bot DM before retrying.', hint);
-  }
+  if (!result) throw new CommandExecutionError('Could not confirm the sent message. Check the Bot DM before retrying.', 'The send result is unknown.');
   if (result.permalink) {
     try {
       const link = parseMessageLink(result.permalink);

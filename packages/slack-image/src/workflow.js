@@ -49,7 +49,7 @@ export async function generateImages(page, options) {
   let reference;
   try {
     await sendPrompt(page, { url, identity: target, prompt, uploads, deadline: Math.min(deadline, Date.now() + 65_000) });
-    // A missing click acknowledgement can still mean it posted. Only inspect the UI; never click again.
+    // A missing click acknowledgement can still mean it posted. Check the assigned tab; never click again.
     reference = await confirmBrowserSend(page, target, requestId, deadline);
   } catch (error) {
     throw withHint(error, `Look for request ${requestId} in ${url}. If sent, copy the original prompt link and use slack-image wait. Do not resend blindly.`);

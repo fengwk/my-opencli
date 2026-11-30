@@ -32,7 +32,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 it('uses ephemeral leases and keeps concurrent DMs and read-only recovery on their assigned pages', async () => {
   expect(generateCommand.siteSession).toBe('ephemeral');
-  sendPrompt.mockResolvedValue('unknown'); // Confirmation must be read-only even if the click acknowledgement is lost.
+  sendPrompt.mockResolvedValue('unknown'); // Confirmation must not send again if the click acknowledgement is lost.
   const other = { ...target, channelId: 'DOTHER', botName: 'other' };
   openBotDm.mockImplementation(async (_page, bot) => bot === 'other' ? other : target);
   confirmBrowserSend.mockImplementation(async (_page, dm, id) => ({ messageTs: id, link: `https://team.slack.com/archives/${dm.channelId}/${id}` }));

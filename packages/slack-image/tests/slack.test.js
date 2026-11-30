@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { confirmBrowserSend, downloadReplyFile, openBotDm, openLinkedDm, parseMessageLink, waitForReply } from '../src/slack.js';
 
 import { readBrowserImage } from '../src/browser-file.js';
+// A send confirmation must not construct another Page lease.
 vi.mock('@jackwener/opencli/browser/page', () => ({ Page: vi.fn(function Page() {}) }));
 vi.mock('../src/browser-file.js', () => ({ readBrowserImage: vi.fn(async () => ({ name: 'image.png', bytes: Buffer.from('test') })) }));
 vi.mock('node:timers/promises', () => ({ setTimeout: ms => new Promise(resolve => setTimeout(resolve, ms)) }));
@@ -251,118 +252,112 @@ describe('browser-only Slack thread', () => {
   const ownMessage = `<div id="message-list_${root}" data-qa="virtual-list-item">${sender('UME', 'me')}<p data-qa="message-text">请求编号 my-id test</p><a class="c-timestamp" href="${link}"></a></div>`;
   const history = rows => `${header}<div data-qa="message_pane">${rows}</div>`;
 
-  // The request marker must match a message in the main pane authored by the logged-in user.
-  it('correlates the same prompt to the root that has this request ID without opening a probe tab', async () => {
-    const { page } = browser(history(otherMessage + ownMessage), dm);
-    await expect(confirmBrowserSend(page, target, 'my-id', deadline())).resolves.toEqual({ messageTs: root, link });
+  // Slow live history should be given the first window, and another sender's message does not count.
+  it('waits for the message in the sending tab without reloading when it appears', async () => {
+    vi.useFakeTimers();
+    const { page, setHtml, reload } = browser(history(otherMessage), dm);
+    const started = Date.now();
+    setTimeout(() => setHtml(history(otherMessage + ownMessage)), 14_000);
+    const check = expect(confirmBrowserSend(page, target, 'my-id', started + 60_000)).resolves.toEqual({ messageTs: root, link });
+    await vi.runAllTimersAsync();
+    await check;
+    expect(Date.now() - started).toBe(14_000);
+    expect(reload).not.toHaveBeenCalled();
+    expect(page.evaluateOnce).not.toHaveBeenCalled();
     expect(Page).not.toHaveBeenCalled();
   });
 
-  // Reproduce the observed stale DM: the original page never sees the row, a newly opened DM does.
+  // The Slack history can stay stale until a full reload, even on the correct route and account.
   it.each([
-    ['finds the message', ownMessage, true],
-    ['cannot confirm another sender', otherMessage, false],
-  ])('%s using just one separate read-only tab', async (_description, probeRows, confirmed) => {
+    ['confirms the original message', history(ownMessage), true],
+    ['fails on a message from another sender', history(otherMessage), false],
+  ])('%s after at most one reload of the same tab', async (_description, rows, confirmed) => {
     vi.useFakeTimers();
-    const stale = history(ownMessage.replace('my-id', 'old-id'));
-    const { page, click, reload } = browser(stale, dm);
-    page.contextId = 'selected-profile';
-    const { page: probe, reload: reloadProbe } = browser(history(probeRows), dm);
-    Page.mockImplementationOnce(function () { return probe; });
+    const { page, setHtml, click, reload } = browser(header, dm);
+    const evaluate = page.evaluate.getMockImplementation();
+    page.evaluate.mockImplementation(async js => js === 'document.visibilityState' ? 'hidden' : evaluate(js));
+    page.getActivePage = () => 'leased-dm';
+    page.selectTab = vi.fn();
+    reload.mockImplementationOnce(() => setTimeout(() => setHtml(rows), 12_000));
     const started = Date.now();
     const result = confirmBrowserSend(page, target, 'my-id', started + 60_000);
-    const verify = confirmed ? expect(result).resolves.toEqual({ messageTs: root, link }) :
-      expect(result).rejects.toMatchObject({ hint: 'The verification tab opened the DM but did not show a matching message.' });
+    const check = confirmed ? expect(result).resolves.toEqual({ messageTs: root, link }) :
+      expect(result).rejects.toMatchObject({ hint: 'The send result is unknown.' });
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(page.evaluateOnce).not.toHaveBeenCalled();
     await vi.runAllTimersAsync();
-    await verify;
-    expect(Date.now() - started).toBe(confirmed ? 8_000 : 32_000);
-    expect(Page).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^site:slack-image:[0-9a-f-]{36}$/),
-      undefined, 'selected-profile', 'background', 'adapter', 'ephemeral', undefined);
-    expect(probe.goto).toHaveBeenCalledExactlyOnceWith(dm);
-    expect(probe.closeWindow).toHaveBeenCalledOnce();
-    expect(reloadProbe).toHaveBeenCalledTimes(confirmed ? 0 : 1);
+    await check;
+    const elapsed = Date.now() - started;
+    if (confirmed) {
+      expect(elapsed).toBeGreaterThanOrEqual(27_000);
+      expect(elapsed).toBeLessThanOrEqual(27_500);
+    } else expect(elapsed).toBe(30_000);
+    expect(page.evaluateOnce).toHaveBeenCalledOnce();
+    expect(page.selectTab).toHaveBeenCalledExactlyOnceWith('leased-dm');
+    expect(reload).toHaveBeenCalledExactlyOnceWith(dm);
     expect(page.goto).not.toHaveBeenCalled();
     expect(page.closeWindow).not.toHaveBeenCalled();
-    expect(page.evaluateOnce).not.toHaveBeenCalled();
+    expect(Page).not.toHaveBeenCalled();
     expect(click).not.toHaveBeenCalled();
-    expect(reload).not.toHaveBeenCalled();
   });
 
-  // A ~15s Bridge navigation plus the live-tab check used nearly the entire old 24s deadline.
-  it.each([60_000, 25_000])('checks a slow probe after navigation without extending the %ims overall deadline', async budget => {
+  // Both windows are limited by the overall deadline; never reload after it expires.
+  it.each([14_000, 18_000])('respects the %ims overall deadline during send confirmation', async budget => {
     vi.useFakeTimers();
-    const { page } = browser(history(''), dm);
-    const probe = browser(header, dm);
-    probe.page.goto.mockImplementationOnce(async () => {
-      await new Promise(resolve => setTimeout(resolve, 15_500));
-      setTimeout(() => probe.setHtml(history(ownMessage)), 3000);
-    });
-    Page.mockImplementationOnce(function () { return probe.page; });
+    const { page, reload } = browser(history(''), dm);
     const started = Date.now();
-    let closedAt;
-    probe.page.closeWindow.mockImplementationOnce(async () => { closedAt = Date.now(); });
-    const result = confirmBrowserSend(page, target, 'my-id', started + budget);
-    const check = budget > 25_000 ? expect(result).resolves.toEqual({ messageTs: root, link }) : expect(result).rejects.toMatchObject({
-      hint: 'The verification tab did not show the DM message pane before the deadline.',
+    const check = expect(confirmBrowserSend(page, target, 'my-id', started + budget)).rejects.toMatchObject({
+      hint: 'The send result is unknown.',
     });
     await vi.runAllTimersAsync();
     await check;
-    expect(closedAt - started).toBe(budget > 25_000 ? 26_500 : budget);
-    expect(probe.page.closeWindow).toHaveBeenCalledOnce();
-    expect(probe.page.evaluateOnce).not.toHaveBeenCalled();
-    expect(page.goto).not.toHaveBeenCalled();
-    expect(page.evaluateOnce).not.toHaveBeenCalled();
-  });
-
-  // A competing tab takes the foreground, and this probe initially has no message pane to refresh.
-  it('reactivates only the probe and refreshes its stale DM once after the message pane mounts', async () => {
-    vi.useFakeTimers();
-    const { page, reload } = browser(history(''), dm);
-    const probe = browser(header, dm);
-    const evaluate = probe.page.evaluate.getMockImplementation();
-    probe.page.evaluate.mockImplementation(async js => js === 'document.visibilityState' ? 'hidden' : evaluate(js));
-    probe.page.evaluate.mockImplementationOnce(async () => 'visible'); // At the end of goto().
-    probe.page.getActivePage = () => 'leased-probe';
-    probe.page.selectTab = vi.fn(async () => { setTimeout(() => probe.setHtml(history('')), 4000); });
-    probe.reload.mockImplementationOnce(() => probe.setHtml(history(ownMessage)));
-    Page.mockImplementationOnce(function () { return probe.page; });
-    const result = expect(confirmBrowserSend(page, target, 'my-id', Date.now() + 60_000)).resolves.toEqual({ messageTs: root, link });
-    await vi.runAllTimersAsync();
-    await result;
-    expect(probe.page.selectTab).toHaveBeenCalledExactlyOnceWith('leased-probe');
-    expect(probe.page.evaluateOnce).toHaveBeenCalledOnce();
-    expect(probe.reload).toHaveBeenCalledExactlyOnceWith(dm);
-    expect(probe.page.closeWindow).toHaveBeenCalledOnce();
-    expect(reload).not.toHaveBeenCalled();
-    expect(page.evaluateOnce).not.toHaveBeenCalled();
+    expect(Date.now() - started).toBe(budget);
+    expect(reload).toHaveBeenCalledTimes(budget > 15_000 ? 1 : 0);
+    expect(Page).not.toHaveBeenCalled();
   });
 
   // Slack can populate the marker in the gap between the polling read and the refresh task.
-  it('does not reload the probe if the original message arrives before the refresh task', async () => {
+  it('does not reload if the original message arrives before the refresh task', async () => {
     vi.useFakeTimers();
-    const { page } = browser(history(''), dm);
-    const probe = browser(history(''), dm);
-    const evaluate = probe.page.evaluateOnce.getMockImplementation();
-    probe.page.evaluateOnce.mockImplementationOnce(js => {
-      probe.setHtml(history(ownMessage));
+    const { page, setHtml, reload } = browser(history(''), dm);
+    const evaluate = page.evaluateOnce.getMockImplementation();
+    page.evaluateOnce.mockImplementationOnce(js => {
+      setHtml(history(ownMessage));
       return evaluate(js);
     });
-    Page.mockImplementationOnce(function () { return probe.page; });
     const check = expect(confirmBrowserSend(page, target, 'my-id', Date.now() + 60_000)).resolves.toEqual({ messageTs: root, link });
     await vi.runAllTimersAsync();
     await check;
-    expect(probe.page.evaluateOnce).toHaveBeenCalledOnce();
-    expect(probe.reload).not.toHaveBeenCalled();
+    expect(page.evaluateOnce).toHaveBeenCalledOnce();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  // A scheduled refresh must not affect a different account or conversation.
+  it.each(['account', 'DM'])('skips the scheduled reload if the %s changes before it runs', async changed => {
+    vi.useFakeTimers();
+    const { page, location, setHtml, reload } = browser(history(''), dm);
+    const evaluate = page.evaluateOnce.getMockImplementation();
+    page.evaluateOnce.mockImplementationOnce(async js => {
+      const result = await evaluate(js);
+      if (changed === 'DM') location.href = dm.replace('DTEST', 'DOTHER');
+      else setHtml(history('').replace('TTEST-UME', 'TTEST-UOTHER'));
+      return result;
+    });
+    const check = expect(confirmBrowserSend(page, target, 'my-id', Date.now() + 60_000)).rejects.toThrow(/changed the workspace, account, or Bot DM/);
+    await vi.runAllTimersAsync();
+    await check;
+    expect(page.evaluateOnce).toHaveBeenCalledOnce();
+    expect(reload).not.toHaveBeenCalled();
   });
 
   // A known account mismatch or an ambiguous request is not a stale history condition.
   it.each([
     ['changed account', history(ownMessage).replace('TTEST-UME', 'TTEST-UOTHER'), /changed the workspace, account, or Bot DM/],
     ['duplicate request', history(ownMessage + ownMessage.replace(root, otherRoot)), /More than one Slack message/],
-  ])('rejects a %s before trying the read-only tab', async (_description, html, error) => {
+  ])('rejects a %s without attempting a reload', async (_description, html, error) => {
     const { page } = browser(html, dm);
-    await expect(confirmBrowserSend(page, target, 'my-id', Date.now() + 60_000)).rejects.toThrow(error);
-    expect(Page).not.toHaveBeenCalled();
+    await expect(confirmBrowserSend(page, target, 'my-id', deadline())).rejects.toThrow(error);
+    expect(page.evaluateOnce).not.toHaveBeenCalled();
   });
 
   it('resolves the Bot name and activates only its own tab after navigation', async () => {
