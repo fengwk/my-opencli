@@ -3,8 +3,8 @@ import { setTimeout } from 'node:timers/promises';
 import { AuthRequiredError, CommandExecutionError, SessionBusyError, SessionLeaseRevokedError, SessionRecoveringError, TimeoutError } from '@jackwener/opencli/errors';
 import { activateOwnTab } from './browser-tab.js';
 
-// Hub gives `generate` an exclusive Slack tab, so whatever the DM composer holds was left by an earlier run of
-// this plugin. Like jimeng-agent, clear it, type this run's prompt, and send; never refuse because of old content.
+// Like jimeng-agent, begin in an exclusive automation tab: clear the composer, type this prompt, then send.
+// Slack can hydrate old drafts even in a fresh tab, so the DM must be dedicated to automation.
 const SLACK_ORIGIN = 'https://app.slack.com';
 const UPLOAD_MARKER = 'data-opencli-slack-upload';
 const POLL_MS = 500;

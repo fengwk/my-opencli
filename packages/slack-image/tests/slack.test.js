@@ -195,12 +195,61 @@ describe('browser-only Slack thread', () => {
     await expect(waitForReply(page, target, root, deadline())).rejects.toThrow(/logged into this Chrome profile/i);
   });
 
+  const otherMessage = `<div id="message-list_1700000000.000000" data-qa="virtual-list-item">${sender('UOTHER', 'someone')}<p data-qa="message-text">请求编号 my-id test</p></div>`;
+  const ownMessage = `<div id="message-list_${root}" data-qa="virtual-list-item">${sender('UME', 'me')}<p data-qa="message-text">请求编号 my-id test</p><a class="c-timestamp" href="${link}"></a></div>`;
+  const history = rows => `${header}<div data-qa="message_pane">${rows}</div>`;
+
   // The request marker must match a message in the main pane authored by the logged-in user.
-  it('correlates the same prompt to the root that has this request ID', async () => {
-    const otherRoot = `<div id="message-list_1700000000.000000" data-qa="virtual-list-item">${sender('UOTHER', 'someone')}<p data-qa="message-text">请求编号 my-id test</p></div>`;
-    const ownRoot = `<div id="message-list_${root}" data-qa="virtual-list-item">${sender('UME', 'me')}<p data-qa="message-text">请求编号 my-id test</p><a class="c-timestamp" href="${link}"></a></div>`;
-    const { page } = browser(`${header}<div data-qa="message_pane">${otherRoot}${ownRoot}</div>`);
+  it('correlates the same prompt to the root that has this request ID without opening a probe tab', async () => {
+    const { page } = browser(history(otherMessage + ownMessage), dm);
+    page.newTab = vi.fn();
     await expect(confirmBrowserSend(page, target, 'my-id', deadline())).resolves.toEqual({ messageTs: root, link });
+    expect(page.newTab).not.toHaveBeenCalled();
+  });
+
+  // Reproduce the observed stale DM: the original page never sees the row, a newly opened DM does.
+  it.each([
+    ['finds the message', ownMessage, true],
+    ['cannot confirm another sender', otherMessage, false],
+  ])('%s using just one separate read-only tab', async (_description, probeRows, confirmed) => {
+    vi.useFakeTimers();
+    const stale = history(ownMessage.replace('my-id', 'old-id'));
+    const { page, setHtml, click, reload } = browser(stale, dm);
+    let active = 'send-tab';
+    page.getActivePage = () => active;
+    page.newTab = vi.fn(async () => 'probe-tab');
+    page.selectTab = vi.fn(async id => { active = id; if (id === 'send-tab') setHtml(stale); });
+    page.closeTab = vi.fn(async () => {});
+    page.goto.mockImplementation(async url => {
+      expect(active).toBe('probe-tab');
+      expect(url).toBe(dm);
+      setHtml(history(probeRows));
+    });
+    const started = Date.now();
+    const result = confirmBrowserSend(page, target, 'my-id', started + 60_000);
+    const verify = confirmed ? expect(result).resolves.toEqual({ messageTs: root, link }) :
+      expect(result).rejects.toThrow(/Could not confirm/);
+    await vi.runAllTimersAsync();
+    await verify;
+    expect(Date.now() - started).toBe(confirmed ? 8_000 : 24_000);
+    expect(page.goto).toHaveBeenCalledOnce();
+    expect(page.newTab).toHaveBeenCalledOnce();
+    expect(page.selectTab.mock.calls).toEqual([['probe-tab'], ['send-tab']]);
+    expect(page.closeTab).toHaveBeenCalledExactlyOnceWith('probe-tab');
+    expect(page.evaluateOnce).not.toHaveBeenCalled();
+    expect(click).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  // A known account mismatch or an ambiguous request is not a stale history condition.
+  it.each([
+    ['changed account', history(ownMessage).replace('TTEST-UME', 'TTEST-UOTHER'), /changed the workspace, account, or Bot DM/],
+    ['duplicate request', history(ownMessage + ownMessage.replace(root, otherRoot)), /More than one Slack message/],
+  ])('rejects a %s before trying the read-only tab', async (_description, html, error) => {
+    const { page } = browser(html, dm);
+    page.newTab = vi.fn();
+    await expect(confirmBrowserSend(page, target, 'my-id', Date.now() + 60_000)).rejects.toThrow(error);
+    expect(page.newTab).not.toHaveBeenCalled();
   });
 
   it('resolves the Bot name and activates only the assigned tab when it is hidden', async () => {

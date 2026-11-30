@@ -1,5 +1,5 @@
 import { readBrowserImage } from './browser-file.js';
-import { activateOwnTab } from './browser-tab.js';
+import { activateOwnTab, assertActiveTab, closeFreshTab, openFreshTab } from './browser-tab.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ArgumentError, AuthRequiredError, CommandExecutionError, TimeoutError } from '@jackwener/opencli/errors';
 
@@ -7,6 +7,8 @@ const APP = 'https://app.slack.com';
 const DM_PATH = /^\/client\/(T[A-Z0-9]+)\/(D[A-Z0-9]+)\/?$/;
 const TS = /^\d{1,16}\.\d{6}$/;
 const ROUTE_MS = 20_000;
+const CONFIRM_MS = 24_000;
+const LIVE_CONFIRM_MS = 8_000;
 const REPLY_MS = 300_000;
 const POLL_MS = 8000;
 const THREAD_SETTLE_MS = 3000;
@@ -229,12 +231,29 @@ export function conversationUrl(target) {
 }
 
 export async function confirmBrowserSend(page, target, requestId, deadline) {
-  const result = await until(Math.min(deadline, Date.now() + 24_000), 500, async () => {
+  const started = Date.now();
+  const stop = Math.min(deadline, started + CONFIRM_MS);
+  const find = untilMs => until(untilMs, 500, async () => {
     const state = await inspect(page, { action: 'confirm', expected: target, requestId });
     verify(state);
     if (state?.state === 'ambiguous') throw new CommandExecutionError('More than one Slack message matches this request. Do not resend.');
     return state?.state === 'confirmed' ? state : null;
   });
+  let result = await find(Math.min(stop, started + LIVE_CONFIRM_MS));
+  if (!result && Date.now() < stop) {
+    // The sending tab may keep displaying stale history after a successful Send. Read the
+    // same DM once in a fresh tab without reloading, closing, or changing the sending tab.
+    const probe = await openFreshTab(page);
+    try {
+      if (Date.now() < stop) {
+        await goto(page, conversationUrl(target));
+        assertActiveTab(page, probe.id);
+        result = await find(stop);
+      }
+    } finally {
+      await closeFreshTab(page, probe);
+    }
+  }
   if (!result) throw new CommandExecutionError('Could not confirm the sent message. Check the Bot DM before retrying.');
   if (result.permalink) {
     try {
