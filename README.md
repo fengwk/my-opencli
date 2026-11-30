@@ -2,6 +2,11 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.85
+
+- `slack-image` restores its own hidden tab whenever an unresolved Thread poll needs it, including a matched panel that has stopped updating. After activation it lets Slack render and verifies the panel again before deciding to navigate or refresh. This fixes missed foreground recovery during same-profile concurrent runs without adding clicks, tabs, resends or refreshes.
+- All six plugins are aligned at `0.1.85`; only `slack-image` behavior changes. Update the installed plugin on Hub and refresh the command catalog.
+
 ## v0.1.84
 
 - `slack-image` can still open the original message's Thread if the reply button appears after the first hover and navigation fallback. A hover that does not find a button no longer counts as a click. The plugin still clicks the Thread button at most once and does not open more tabs or resend the prompt.
