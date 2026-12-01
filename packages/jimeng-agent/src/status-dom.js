@@ -38,6 +38,11 @@ const CURRENT_AGENTIC_ROOT_TOKEN_RE_SOURCE = '^agentic-[A-Za-z0-9_-]+$';
 const RECORD_ROOT_WRAPPER_HINTS_RE_SOURCE = '^(list|virtual|item|content|container|wrapper|feed|header|footer|empty|skeleton)([_-]|$)';
 // Jimeng history cards expose a 16-hex 资产编号 (asset id) in their text.
 const ASSET_ID_RE_SOURCE = '^[0-9a-fA-F]{16}$';
+// The official 下载 button fetches the whole MP4 in page script and then saves it
+// as a blob, so Chrome reports the download only once that fetch has finished.
+// On a slow CDN this took 4.8 minutes for an 11.6 MB, 9 s video (2026-12-01);
+// a 30 s wait reported "No download matched" while the file was still coming.
+export const OFFICIAL_DOWNLOAD_WAIT_MS = 300_000;
 const LABELED_ASSET_ID_RE_SOURCE = '资产编号\\s*[：:]\\s*([0-9a-fA-F]{16})';
 const EMPTY_STATE_TEXT = '暂未找到相关内容';
 const EMPTY_STATE_PREFIX_BUDGET = 16;
@@ -1346,7 +1351,7 @@ async function downloadViaOfficialButton(page, match, searchKey, outputDir, safe
   }
 
   const downloadStartedAt = Date.now();
-  const waitPromise = page.waitForDownload('jimeng-', 30_000);
+  const waitPromise = page.waitForDownload('jimeng-', OFFICIAL_DOWNLOAD_WAIT_MS);
   const clickResult = await page.click(`[data-opencli-jimeng-download="${marker}"]`).catch(() => null);
   if (!clickResult || clickResult.matches_n !== 1) {
     void waitPromise.catch(() => null);

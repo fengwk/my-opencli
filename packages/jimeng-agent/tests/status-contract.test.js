@@ -266,7 +266,8 @@ describe('jimeng-agent/status download routes', () => {
     const [row] = await runStatus(page);
     expect(page.cdp).toHaveBeenCalledWith('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 256, y: 52 });
     expect(page.click).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/^\[data-opencli-jimeng-download=/));
-    expect(page.waitForDownload).toHaveBeenCalledExactlyOnceWith('jimeng-', 30_000);
+    // The page saves a blob only after fetching the whole file, which can take minutes.
+    expect(page.waitForDownload).toHaveBeenCalledExactlyOnceWith('jimeng-', 300_000);
     expect(row).toMatchObject({
       downloaded: true, collected: true, 'download-variant': 'official-button', 'download-note': 'official-download-button',
     });

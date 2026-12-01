@@ -601,7 +601,10 @@ Download strategy (`--download 1`) mirrors `chatgpt-agent` file collection:
 1. Hover the matched card and look for the **下载** button in its top action group.
    If there is no top group, look in the card's other action groups for a download
    icon or label. Use `waitForDownload` (full quality; typically ~9MB+); success
-   reports `download-variant: official-button`.
+   reports `download-variant: official-button`. The button fetches the whole MP4
+   in page script before Chrome sees a (blob) download, so the wait is 5 minutes:
+   on a slow CDN one 11.6 MB video took 4.8 minutes. Give the command a browser
+   budget above that, e.g. `OPENCLI_BROWSER_COMMAND_TIMEOUT=420`.
 2. Remap Windows Chrome paths (`C:\...` → `/mnt/c/...` on WSL)
 3. Copy into managed `--op` and rewrite `path` (`collected=true`, `collected-from=<chrome path>`)
 4. Fall back only to a search-API media URL whose business/asset identity
