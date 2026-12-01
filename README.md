@@ -2,6 +2,12 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.87
+
+- `jimeng-agent` proves each prompt line break landed. It counts the editor's breaks before and after each Shift+Enter, waits up to 2 seconds with forced frames, presses again only when the count did not move, and stops before submitting if a break never lands. Before, a busy page could swallow the header breaks while the old check still passed, so the prompt failed `lineStructure` only at the content checkpoint. The compact-dock picker check now polls up to 6 seconds with forced frames, and its failure message says whether the picker opened, matched and closed.
+- `jimeng-agent status --download 1` waits up to 5 minutes for the official download. The 下载 button fetches the whole MP4 in page script before Chrome sees a blob download. On a slow CDN an 11.6 MB video took 4.8 minutes, and a later retry of the same video did not land within 5 minutes, so the old 30-second wait reported `No download matched` while the file was still coming. Give the whole command a browser budget above the wait, e.g. `OPENCLI_BROWSER_COMMAND_TIMEOUT=420`; the 60-second default ends it first. A download that still misses the wait is collected by running `status` again; nothing is resubmitted.
+- Verified live in the local foreground: before the line-break fix, 9 of 13 batch submissions failed preparation (6 `lineStructure`, 2 picker checks, 1 without a recorded reason); with it, the next 19 submissions all prepared on the first try. The longer download wait has run live only on downloads that finished within 21 seconds. All six plugins are aligned at `0.1.87`; only `jimeng-agent` behavior changes. Update the installed plugin on Hub and refresh the command catalog.
+
 ## v0.1.86
 
 - `jimeng-agent` handles Jimeng's credit confirmation card. `video --max-credits N` and the new `confirm --asset-id ID --max-credits N` act only on the card in the record that carries this submission's asset ID. They click `全部生成` at most once, and only when the card offers one video for N credits or fewer; then they wait for the queue signal. Results report `generation` (`queued`, `card_pending`, `over_budget`, `card_mismatch`, `click_unverified`, `unknown`), `credits` and `card-clicked`; `unknown` adds `generation-detail`. Nothing is resubmitted. While waiting, the plugin takes small screenshots, because Chrome stops rendering a covered automation window and Jimeng then never shows the newest record.
