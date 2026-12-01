@@ -5,6 +5,7 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 
 import { cliColumns, fromCliArgs, toCliRows } from './src/cli-public.js';
+import { isAssetIdKey, runRecordStatus } from './src/record-status-dom.js';
 import { JIMENG_DOMAIN, runJimengStatus } from './src/status-dom.js';
 import { normalizeStatusArgs } from './src/status-contract.js';
 
@@ -94,6 +95,9 @@ export const statusCommand = cli({
   },
   func: async (page, kwargs) => {
     const canonical = normalizeStatusArgs(fromCliArgs(kwargs));
-    return toCliRows(await runJimengStatus(page, canonical));
+    // Agent submissions are found through their conversation record; the
+    // history search is kept for other search keys and unknown asset ids.
+    const rows = isAssetIdKey(canonical.searchKey) ? await runRecordStatus(page, canonical) : null;
+    return toCliRows(rows ?? await runJimengStatus(page, canonical));
   },
 });

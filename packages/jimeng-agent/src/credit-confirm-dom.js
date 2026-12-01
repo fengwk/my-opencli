@@ -138,7 +138,7 @@ function inspectRecord(workspaceUrl, assetId, maxCredits, stableCredits) {
 // target appeared right after a screenshot. A screenshot forces a frame (the
 // canvas flow relies on the same workaround).
 const FRAME_EVERY_POLLS = 2;
-async function forceFrame(page) {
+export async function forceFrame(page) {
   if (typeof page.screenshot !== 'function') return;
   await page.screenshot({ format: 'jpeg', quality: 1 }).catch(() => null);
 }

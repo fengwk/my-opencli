@@ -1034,7 +1034,7 @@ export function selectExactDomMatch(items, primary, searchKey) {
   return byExactText.length === 1 ? byExactText[0] : null;
 }
 
-async function downloadTaskVideo(page, match, searchKey, outputDir) {
+export async function downloadTaskVideo(page, match, searchKey, outputDir) {
   fs.mkdirSync(outputDir, { recursive: true });
   const safeId = String(match.dataId || match.locatorId || 'video').replace(/[^\w.-]+/g, '_').slice(0, 80);
   let uiError = '';
@@ -1161,6 +1161,10 @@ async function downloadViaOfficialButton(page, match, searchKey, outputDir, safe
     }
     const root = nodes[0];
     root.scrollIntoView({ block: 'center', inline: 'nearest' });
+    // A conversation record is taller than the viewport; center its card so
+    // the hover point lands on screen.
+    const slot = root.querySelector('[class*="slot-card-container"]');
+    if (slot && typeof slot.scrollIntoView === 'function') slot.scrollIntoView({ block: 'center', inline: 'nearest' });
     ${cardHoverTarget}
     return {
       nodeCount: 1,
@@ -1503,7 +1507,7 @@ function assertPageCapabilities(page) {
   }
 }
 
-function clipText(value, max) {
+export function clipText(value, max) {
   const text = String(value || '').replace(/\s+/g, ' ').trim();
   if (text.length <= max) return text;
   return `${text.slice(0, max - 1)}…`;

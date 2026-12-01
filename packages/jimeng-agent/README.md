@@ -529,6 +529,15 @@ Set the OpenCLI timeout as in the examples so it does not interrupt these waits.
 Jimeng virtualizes old records; if the requested record is not rendered,
 `confirm` returns `unknown` rather than clicking another record.
 
+Chrome stops producing frames for a covered automation window:
+`requestAnimationFrame` stalls while `document.visibilityState` stays
+`visible`, and the record list then never mounts the newest record. While it
+polls, the adapter takes a small screenshot every other second to force a frame.
+An `unknown` row carries `generation-detail` (`no-record`, `no-card`,
+`wrong-page`, `page-hidden`, `nested-record`, `ambiguous-record`,
+`tab-switched`). `OPENCLI_JIMENG_RECORD_VERBOSE=1` prints the loaded records and
+whether frames are running to stderr.
+
 Both commands return `credits` (observed card total or `null`), `card-clicked`
 (boolean; at most one click), `max-credits` (the supplied budget or `null`),
 and `generation`:
@@ -545,7 +554,16 @@ and `generation`:
 
 ## Status / download
 
-Search history by asset id or prompt snippet, optionally download the newest ready video.
+Look up a submission by asset id or prompt snippet, optionally download the newest ready video.
+
+A 16-hex asset id is resolved through its conversation record: the record whose
+user message carries `资产编号：<id>`, paging up through older records up to
+`--max-pages`. The header history search does not index Agent turns, so this is
+the only path that finds them. Such rows report `source: conversation` and one of
+`ready` (the card plays a video), `generating`, `card_pending` (a credit card
+waits for `confirm`), `cancelled`, `failed` or `unknown`; only Jimeng's reply and
+card decide, never words quoted in the prompt. An asset id without a record, and
+any other search key, falls back to the history search below.
 
 The history search box now lives in the page header (portaled out of the
 record-list container). The adapter still binds that unique visible input to
@@ -567,7 +585,11 @@ opencli jimeng-agent status \
   --op ~/Downloads/jimeng-agent
 ```
 
-Returned fields include `status` (`ready` / `generating` / `cancelled` / `not_found` / `failed` / `unknown`), `data-id`, `task-type`, `path`, `collected`, `collected-from`, `download-bytes`, `download-note`, `download-variant`, `download-error`, and `download-warning`.
+Returned fields include `status` (`ready` / `generating` / `card_pending` / `cancelled` / `not_found` / `failed` / `unknown`), `source`, `data-id`, `task-type`, `path`, `collected`, `collected-from`, `download-bytes`, `download-note`, `download-variant`, `download-error`, `download-warning`, and `download-skipped` (the status that prevented a download).
+
+The official file keeps Jimeng's `AIGC` container tag (verified on a
+conversation record, 2026-12-01). Chrome's own copy stays in its download
+directory; `path` is the copy under `--op`.
 
 Download strategy (`--download 1`) mirrors `chatgpt-agent` file collection:
 

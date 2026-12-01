@@ -6,6 +6,7 @@ import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors'
 
 import { confirmCommand } from '../confirm.js';
 import { observeGeneration } from '../src/credit-confirm-dom.js';
+import { runRecordStatus } from '../src/record-status-dom.js';
 import {
   JIMENG_GENERATE_URL,
   assertSubmitCapabilities,
@@ -2009,6 +2010,56 @@ describe('jimeng-agent — credit confirmation', () => {
     await expect(confirmCommand.func(page, args)).rejects.toThrow(/--max-credits/);
     await expect(confirmCommand.func(page, { ...args, 'asset-id': 'invalid', 'max-credits': 90 })).rejects.toThrow(/--asset-id/);
     expect(page.goto).not.toHaveBeenCalled();
+  });
+});
+
+// The header history search does not index Agent turns (live, 2026-12-01), so
+// status resolves an asset id through its conversation record.
+describe('jimeng-agent — status through the conversation record', () => {
+  const canonical = { workspace: CREDIT_WORKSPACE, searchKey: CREDIT_ASSET_ID, download: false, maxPages: 2 };
+  const videoCard = (inner) => `<div class="slot-card-container-atCTDD"><div class="video-card-container-HI8Osu">${inner}</div></div>`;
+  const statusPage = async (chatHtml) => {
+    const result = createPreferencePage({ chatHtml });
+    await result.page.goto(CREDIT_WORKSPACE_URL);
+    return result;
+  };
+
+  it.each([
+    ['ready', `<p>已提交 ✅ 视频正在生成中</p>${videoCard('<video src="https://v3-artist.vlabvod.com/a.mp4"></video>')}`],
+    ['generating', `<p>已提交 ✅</p>${videoCard('<div>排队加速中</div>')}`],
+    ['generating', '<p>已提交 ✅</p>'],
+    ['card_pending', creditCard(1, '54')],
+    ['cancelled', '<p>已提交 ✅</p><p>生成已取消。积分已返还</p>'],
+    ['failed', `<p>已提交 ✅</p>${videoCard('<div>生成失败</div>')}`],
+  ])('reports %s from what Jimeng rendered', async (status, reply) => {
+    // The prompt quotes words from every state; only the reply may decide.
+    const prompt = `资产编号：${CREDIT_ASSET_ID}\n\n---\n\n已提交 生成失败 生成已取消 <video src="https://x"></video>`;
+    const { page } = await statusPage(chatTurn('1111111111111111', '<p>已提交 ✅</p>') + chatTurn(CREDIT_ASSET_ID, reply, prompt));
+    const [row] = await runRecordStatus(page, canonical);
+    expect(row).toMatchObject({ status, dataId: CREDIT_ASSET_ID, source: 'conversation', matchCount: 1, downloaded: false });
+  });
+
+  it('waits out the brief duplicate render of the first viewport', async () => {
+    const { page, state, render } = await statusPage(chatTurn(CREDIT_ASSET_ID, creditCard()).repeat(2));
+    const sleep = page.sleep.bind(page);
+    page.sleep = async (seconds) => {
+      state.chatHtml = chatTurn(CREDIT_ASSET_ID, creditCard());
+      render();
+      return sleep(seconds);
+    };
+    const [row] = await runRecordStatus(page, canonical);
+    expect(row.status).toBe('card_pending');
+  });
+
+  it('returns null when no record carries the asset id so the history search can run', async () => {
+    const { page } = await statusPage(chatTurn('1111111111111111', '<p>已提交 ✅</p>'));
+    expect(await runRecordStatus(page, canonical)).toBeNull();
+  });
+
+  it('skips the download when the record is not ready', async () => {
+    const { page } = await statusPage(chatTurn(CREDIT_ASSET_ID, creditCard()));
+    const [row] = await runRecordStatus(page, { ...canonical, download: true, outputDir: '/nonexistent' });
+    expect(row).toMatchObject({ status: 'card_pending', downloaded: false, downloadSkipped: 'card_pending' });
   });
 });
 
