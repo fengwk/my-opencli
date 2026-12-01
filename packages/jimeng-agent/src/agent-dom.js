@@ -29,7 +29,7 @@ import {
   normalizePromptValidationText as normalizeCheckpointText,
 } from './checkpoint.js';
 
-import { generationResult, observeGeneration } from './credit-confirm-dom.js';
+import { forceFrame, generationResult, observeGeneration } from './credit-confirm-dom.js';
 
 import {
   JIMENG_CONVERSATION_PATH,
@@ -1572,7 +1572,8 @@ async function uploadReferenceAssets(page, assets, uploads, startAssetIndex) {
       throw phaseError(
         'upload',
         `Expected ${index} confirmed Jimeng media card(s) before ${asset.label} (${index} upload(s)), found ${mediaCardCount}`
-        + ` (slots=${before.count - mediaCardCount}, pickerConfirmed=${hiddenImages ? false : 'not checked'}, details=${JSON.stringify(cardDump)})`,
+        + ` (slots=${before.count - mediaCardCount}, pickerConfirmed=${hiddenImages ? false : 'not checked'}`
+        + `${hiddenImages ? `, picker=${describeMentionPickerCheck()}` : ''}, details=${JSON.stringify(cardDump)})`,
         'No generation was submitted. The upload sequence stopped before writing the prompt.',
         index,
       );
@@ -2002,6 +2003,8 @@ async function fillPromptWithRichMentions(page, agentPrompt, assets, mentionDebu
     );
   }
 
+  // A covered window can stop producing frames; start typing from a fresh one.
+  await forceFrame(page);
   const normalizedPrompt = agentPrompt.replace(/\\n/g, '\n');
   const segments = buildMentionSegments(normalizedPrompt, assets);
   let expectedMentionCount = 0;
@@ -3132,31 +3135,72 @@ async function typeMentionAsciiKey(page, char) {
   });
 }
 
+// Line breaks in the prompt editor, counted two ways from the DOM (so not
+// dependent on painted frames): <br> soft breaks plus paragraph boundaries,
+// and newlines in the rendered text. A break has landed when either grows.
+export const PROMPT_EDITOR_BREAK_COUNT_SCRIPT = `(() => {
+  const editor = findPromptEditor();
+  if (!editor) return null;
+  const paragraphs = [...editor.children].filter((el) => {
+    const cls = String(el.className || '');
+    return cls.includes('paragraph') || el.tagName === 'P';
+  }).length;
+  const breaks = [...editor.querySelectorAll('br')]
+    .filter((br) => !br.classList.contains('ProseMirror-trailingBreak')).length;
+  return {
+    breaks: Math.max(0, paragraphs - 1) + breaks,
+    newlines: (String(editor.innerText || '').match(/\\n/g) || []).length,
+  };
+})()`;
+const SOFT_BREAK_ATTEMPTS = 3;
+const SOFT_BREAK_LAND_SECONDS = 2;
+
+async function countPromptEditorBreaks(page) {
+  return page.evaluate(`(() => {
+    ${buildPromptEditorLocatorScript()}
+    return ${PROMPT_EDITOR_BREAK_COUNT_SCRIPT};
+  })()`);
+}
+
+export function softBreakLanded(before, after) {
+  return after.breaks > before.breaks || after.newlines > before.newlines;
+}
+
+/**
+ * Insert one soft line break and prove it landed.
+ *
+ * Live (2026-12-01, batch submissions): on a busy page every break of the
+ * header block was swallowed while text still arrived, and the old check
+ * ("two blocks exist") passed anyway once any break existed. Compare the
+ * rendered break count before and after instead, wait for it with forced
+ * frames, and press again only when the count did not move. Never return
+ * silently: a lost break would only surface later as a lineStructure failure.
+ */
 async function insertSoftBreak(page) {
-  // Verify the break actually landed: Shift+Enter can be swallowed when the
-  // editor just committed a mention (flaky lineStructure checkpoints).
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const before = await countPromptEditorBreaks(page);
+  for (let attempt = 0; attempt < SOFT_BREAK_ATTEMPTS; attempt += 1) {
     await clickPromptEditorEnd(page);
     await focusPromptEditorEnd(page);
     // Shift modifier bit = 8. Do not use bare nativeKeyPress('Enter'): current
     // Chrome drops incomplete Enter descriptors (no code / no text).
     await dispatchEnterKey(page, 8);
-    await page.sleep(0.25);
-    const broke = await page.evaluate(`(() => {
-      ${buildPromptEditorLocatorScript()}
-      const editor = findPromptEditor();
-      if (!editor) return false;
-      const text = editor.innerText || '';
-      if (text.endsWith('\\n')) return true;
-      const blocks = [...editor.children].filter((el) => {
-        const cls = String(el.className || '');
-        return cls.includes('paragraph') || el.tagName === 'P' || el.tagName === 'BR';
-      });
-      return blocks.length >= 2;
-    })()`);
-    if (broke) return;
-    await page.sleep(0.2);
+    const deadline = Date.now() + SOFT_BREAK_LAND_SECONDS * 1000;
+    let poll = 0;
+    do {
+      await page.sleep(0.15);
+      const after = await countPromptEditorBreaks(page);
+      // Without an editor the caret helpers above have already thrown.
+      if (!before || !after) return;
+      if (softBreakLanded(before, after)) return;
+      poll += 1;
+      if (poll % 3 === 0) await forceFrame(page);
+    } while (Date.now() < deadline);
   }
+  throw phaseError(
+    'prompt',
+    `A line break did not land in the Jimeng prompt editor after ${SOFT_BREAK_ATTEMPTS} Shift+Enter presses`,
+    'No generation was submitted. Keep the Jimeng window visible and retry.',
+  );
 }
 
 export function buildMentionCandidateExpression(asset, marker, click = false) {
@@ -3563,23 +3607,47 @@ async function collectMentionPickerReferences(page) {
   })()`);
 }
 
+// Live (2026-12-01): the compact-dock picker check failed intermittently on a
+// busy page while later attempts of the same request passed. Poll longer and
+// force frames so the picker list can render; keep the last attempt's facts
+// for the failure message.
+const MENTION_PICKER_CONFIRM_SECONDS = 6;
+let lastMentionPickerCheck = null;
+
+function describeMentionPickerCheck() {
+  return lastMentionPickerCheck ? JSON.stringify(lastMentionPickerCheck) : 'none';
+}
+
 async function confirmImagesInMentionPicker(page, sources) {
+  lastMentionPickerCheck = { expected: sources.size, opened: false, options: null, matched: false, closed: false };
   const before = await collectContentCheckpointSnapshot(page);
-  if (!before.surfaceReady || before.menuVisible) return false;
+  if (!before.surfaceReady || before.menuVisible) {
+    lastMentionPickerCheck.blocked = before.surfaceReady ? 'menu-already-open' : 'surface-not-ready';
+    return false;
+  }
   const opened = await openMentionPickerViaToolbar(page);
   if (!opened?.ok) return false;
+  lastMentionPickerCheck.opened = true;
   let matched = false;
   let closed = false;
   try {
-    const deadline = Date.now() + 3_000;
+    const deadline = Date.now() + MENTION_PICKER_CONFIRM_SECONDS * 1000;
+    let poll = 0;
     do {
       const options = await collectMentionPickerReferences(page);
+      lastMentionPickerCheck.options = options.map(({ label, previewSrc }) => ({
+        label,
+        src: !previewSrc ? 'none' : sources.get(label) === previewSrc ? 'same' : previewSrc.split(':')[0],
+      }));
       matched = options.length === sources.size
         && new Set(options.map(({ label }) => label)).size === sources.size
         && options.every(({ label, previewSrc }) => sources.has(label) && sources.get(label) === previewSrc);
       if (matched) break;
+      poll += 1;
+      if (poll % 4 === 0) await forceFrame(page);
       await page.sleep(0.15);
     } while (Date.now() < deadline);
+    lastMentionPickerCheck.matched = matched;
   } finally {
     // Clicking the editor closes the toolbar picker without selecting an
     // asset, typing a query or activating the adjacent Generate control.
@@ -3605,6 +3673,7 @@ async function confirmImagesInMentionPicker(page, sources) {
         await page.sleep(0.15);
       } while (Date.now() < deadline);
     }
+    lastMentionPickerCheck.closed = closed;
   }
   return matched && closed;
 }

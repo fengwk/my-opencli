@@ -33,6 +33,7 @@ import {
   resolveMentionDebugOptions,
   runContentCheckpoint,
   runPreInputControlsCheck,
+  softBreakLanded,
   submitPreparedGeneration,
 } from '../src/agent-dom.js';
 
@@ -658,6 +659,23 @@ describe('jimeng-agent/agent-dom — Enter event descriptors', () => {
         modifiers: 8,
       },
     ]);
+  });
+
+  it('counts a soft break as landed only when the editor gained a break or a rendered newline', () => {
+    const before = { breaks: 2, newlines: 3 };
+    expect(softBreakLanded(before, { breaks: 3, newlines: 3 })).toBe(true);
+    expect(softBreakLanded(before, { breaks: 2, newlines: 4 })).toBe(true);
+    // Live 2026-12-01: swallowed header breaks left both counts unchanged.
+    expect(softBreakLanded(before, { breaks: 2, newlines: 3 })).toBe(false);
+  });
+
+  it('presses again only after a break did not land and never returns silently', () => {
+    const insert = sourceBetween('async function insertSoftBreak(', 'export function buildMentionCandidateExpression(');
+    expect(insert).toContain('const before = await countPromptEditorBreaks(page);');
+    expect(insert).toContain('if (softBreakLanded(before, after)) return;');
+    expect(insert).toContain('await forceFrame(page);');
+    expect(insert).toContain('No generation was submitted.');
+    expect(insert).not.toContain('blocks.length >= 2');
   });
 });
 
