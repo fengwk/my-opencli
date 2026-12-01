@@ -2,6 +2,12 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.86
+
+- `jimeng-agent` handles Jimeng's credit confirmation card. `video --max-credits N` and the new `confirm --asset-id ID --max-credits N` act only on the card in the record that carries this submission's asset ID. They click `全部生成` at most once, and only when the card offers one video for N credits or fewer; then they wait for the queue signal. Results report `generation` (`queued`, `card_pending`, `over_budget`, `card_mismatch`, `click_unverified`, `unknown`), `credits` and `card-clicked`; `unknown` adds `generation-detail`. Nothing is resubmitted. While waiting, the plugin takes small screenshots, because Chrome stops rendering a covered automation window and Jimeng then never shows the newest record.
+- `jimeng-agent status` finds a 16-hex asset ID through its conversation record, because the header history search does not index Agent turns. It reports `ready`, `generating`, `card_pending`, `cancelled`, `failed` or `unknown` with `source: conversation`, and downloads ready videos through the official button (`download-variant: official-button`, `AIGC` tag kept). Other search keys still use the history search. `video` accepts a caller-supplied `--asset-id`, and stops before uploading if earlier reference media cannot be cleared.
+- Verified live in the local foreground: a 54-credit card was left alone with `--max-credits 0`, clicked once and queued with `--max-credits 54`, then reported as generating, ready and officially downloaded. All six plugins are aligned at `0.1.86`; only `jimeng-agent` behavior changes. Update the installed plugin on Hub and refresh the command catalog.
+
 ## v0.1.85
 
 - `slack-image` restores its own hidden tab whenever an unresolved Thread poll needs it, including a matched panel that has stopped updating. After activation it lets Slack render and verifies the panel again before deciding to navigate or refresh. This fixes missed foreground recovery during same-profile concurrent runs without adding clicks, tabs, resends or refreshes.

@@ -552,6 +552,11 @@ and `generation`:
 | `click_unverified` | A click was attempted, but submission or queueing could not be verified. Inspect Jimeng before retrying; do not resubmit. |
 | `unknown` | No card or queue signal could be safely attributed to this turn within the wait. |
 
+Verified live on 2026-12-01 in the local foreground: a 54-credit card returned
+`over_budget` with `--max-credits 0`, then `confirm --max-credits 54` clicked it
+once and returned `queued` in 19 seconds. `status` then reported `generating`,
+`ready` about seven minutes later, and an official download.
+
 ## Status / download
 
 Look up a submission by asset id or prompt snippet, optionally download the newest ready video.
