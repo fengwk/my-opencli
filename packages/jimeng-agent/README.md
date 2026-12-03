@@ -590,7 +590,7 @@ opencli jimeng-agent status \
   --op ~/Downloads/jimeng-agent
 ```
 
-Returned fields include `status` (`ready` / `generating` / `card_pending` / `cancelled` / `not_found` / `failed` / `unknown`), `source`, `data-id`, `task-type`, `path`, `collected`, `collected-from`, `download-bytes`, `download-note`, `download-variant`, `download-error`, `download-warning`, and `download-skipped` (the status that prevented a download).
+Returned fields include `status` (`ready` / `generating` / `card_pending` / `cancelled` / `not_found` / `failed` / `unknown`), `source`, `data-id`, `task-type`, `reply` (clipped assistant/card reply text for conversation records), `path`, `collected`, `collected-from`, `download-bytes`, `download-note`, `download-variant`, `download-error`, `download-warning`, and `download-skipped` (the status that prevented a download).
 
 The official file keeps Jimeng's `AIGC` container tag (verified on a
 conversation record, 2026-12-01). Chrome's own copy stays in its download

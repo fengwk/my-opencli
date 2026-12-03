@@ -88,6 +88,7 @@ export const statusCommand = cli({
     'rank',
     'source',
     'mediaUrl',
+    'reply',
     'text',
   ]),
   validateArgs: (kwargs) => {

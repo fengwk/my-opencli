@@ -2079,6 +2079,18 @@ describe('jimeng-agent — status through the conversation record', () => {
     const [row] = await runRecordStatus(page, { ...canonical, download: true, outputDir: '/nonexistent' });
     expect(row).toMatchObject({ status: 'card_pending', downloaded: false, downloadSkipped: 'card_pending' });
   });
+
+  // Ensure Jimeng's own reply text (such as the chosen model line) is exposed
+  // separately from the prompt-leading `text` field so callers can detect model downgrades.
+  it('exposes the assistant reply text without including the user prompt', async () => {
+    const longPrompt = `资产编号：${CREDIT_ASSET_ID}\n\n---\n\n${'长提示词内容'.repeat(80)}`;
+    const reply = '<p>已提交生成任务</p><p>模型：Seedance2.0 Fast VIP</p><p>排队加速中</p>';
+    const { page } = await statusPage(chatTurn(CREDIT_ASSET_ID, reply, longPrompt));
+    const [row] = await runRecordStatus(page, canonical);
+    expect(row.status).toBe('generating');
+    expect(row.reply).toContain('模型：Seedance2.0 Fast VIP');
+    expect(row.reply).not.toContain('长提示词内容');
+  });
 });
 
 describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration', () => {

@@ -97,6 +97,7 @@ function inspectAssetRecord(assetId, mode) {
   else if (/将生成以下视频/.test(reply) && /全部生成/.test(reply)) status = 'card_pending';
   return {
     kind: 'found', locatorId, status, hasCard: Boolean(card), hasVideo,
+    reply: String(reply || '').replace(/\s+/g, ' ').trim(),
     text: String(record.innerText || record.textContent || '').trim(),
   };
 }
@@ -177,6 +178,7 @@ export async function runRecordStatus(page, canonical) {
     searchKey: canonical.searchKey,
     dataId: assetId,
     taskType: 'video',
+    reply: clipText(record.reply, 240),
     text: clipText(record.text, 240),
     cancelled: record.status === 'cancelled',
     downloaded: false,

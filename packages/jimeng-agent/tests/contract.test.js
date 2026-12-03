@@ -691,7 +691,7 @@ describe('jimeng-agent/contract — agentPrompt assembly', () => {
       model_version: 'seedance2.0_vip',
     }));
     expect(out.agentPrompt).toBe(
-      '(必须使用 Seedance2.0 VIP 模型）\n\n'
+      '你要使用 Seedance2.0 VIP 模型，模型标识参数必须严格设置为 `seedance2.0_vip`，绝对禁止使用 `seedance2.0` 或其它任何模型标识，模型标识必须设定为 `seedance2.0_vip`。\n\n'
       + '你必须严格按照下面的提示词内容生成1个16:9的5s视频\n\n'
       + `资产编号：${out.assetId}`,
     );
@@ -702,7 +702,7 @@ describe('jimeng-agent/contract — agentPrompt assembly', () => {
       model_version: 'seedance2.0fast_vip',
     }));
     expect(out.agentPrompt).toBe(
-      '(必须使用 Seedance2.0 Fast VIP 模型）\n\n'
+      '你要使用 Seedance2.0 Fast VIP 模型，模型标识参数必须严格设置为 `seedance2.0fast_vip`，绝对禁止使用 `seedance2.0fast` 或其它任何模型标识，模型标识必须设定为 `seedance2.0fast_vip`。\n\n'
       + '你必须严格按照下面的提示词内容生成1个16:9的5s视频\n\n'
       + `资产编号：${out.assetId}`,
     );

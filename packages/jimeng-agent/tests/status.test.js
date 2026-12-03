@@ -56,6 +56,7 @@ describe('jimeng-agent/status command registration', () => {
       'rank',
       'source',
       'media-url',
+      'reply',
     ]) {
       expect(statusCommand.columns).toContain(column);
     }
