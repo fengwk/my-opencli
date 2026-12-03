@@ -2,6 +2,12 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.89
+
+- `slack-image generate` no longer refuses prompts that contain quotes. Slack's web composer rewrites straight and curly quotes and apostrophes as text is typed: on 2026-12-03 in the automation DM, `大字“哈尔滨站”与"长白山"` became `大字“哈尔滨站“与”长白山“` and `don't` became `don’t`, while `「」`, `--`, `—`, `...` and `…` stayed unchanged. The composer check compared the text exactly, so every prompt with a quote or apostrophe stopped before Send with `The Slack composer no longer held exactly this run's prompt and attachments.`, and the hint wrongly blamed concurrent requests in the same DM. The check now treats `"`, `'`, `‘`, `’`, `“` and `”` as the same character at every stage (typing, attachment marking, readiness and the final check-and-click). The prompt is typed unchanged, so the sent message shows Slack's quote marks.
+- Any other composer difference still stops before Send, and the error now names the first differing character with code points and nearby text, e.g. `at character 4: expected "站" U+7AD9, Slack shows "长" U+957F`. Unexpected attachments get their own message. The hint keeps `No message was sent.` and mentions running one request per DM at a time only as the fix for a draft that belongs to another request.
+- Verified with full repository validation and the Vitest suite (72 test files, 1302 tests), including replays of both observed rewrites through the whole send path; live Slack verification pending Hub upgrade to `0.1.89`. All six plugins are aligned at `0.1.89`; only `slack-image` behavior changes. Update the installed plugin on Hub and refresh the command catalog.
+
 ## v0.1.88
 
 - `jimeng-agent` pins explicit model identifiers in the Agent prompt header for `seedance2.0_vip` and `seedance2.0fast_vip` (e.g. ``模型标识参数必须严格设置为 `seedance2.0fast_vip` `` and prohibiting fallback to non-VIP identifiers). On live Jimeng Agent turns (2026-12-03), the weaker parenthetical `(必须使用 Seedance2.0 Fast VIP 模型）` was ignored and Jimeng submitted ordinary `Seedance2.0 Fast` instead.
