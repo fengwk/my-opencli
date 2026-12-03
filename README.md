@@ -2,6 +2,12 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.88
+
+- `jimeng-agent` pins explicit model identifiers in the Agent prompt header for `seedance2.0_vip` and `seedance2.0fast_vip` (e.g. ``模型标识参数必须严格设置为 `seedance2.0fast_vip` `` and prohibiting fallback to non-VIP identifiers). On live Jimeng Agent turns (2026-12-03), the weaker parenthetical `(必须使用 Seedance2.0 Fast VIP 模型）` was ignored and Jimeng submitted ordinary `Seedance2.0 Fast` instead.
+- `jimeng-agent status` now returns a `reply` field containing the clipped assistant/card reply text (excluding the user prompt) on conversation records, so callers can inspect the model and queue message Jimeng rendered instead of seeing only the prompt prefix in `text`.
+- Verified with full repository validation and Vitest suite; live Jimeng verification pending Hub upgrade to `0.1.88`. All six plugins are aligned at `0.1.88`; only `jimeng-agent` behavior changes. Update the installed plugin on Hub and refresh the command catalog.
+
 ## v0.1.87
 
 - `jimeng-agent` proves each prompt line break landed. It counts the editor's breaks before and after each Shift+Enter, waits up to 2 seconds with forced frames, presses again only when the count did not move, and stops before submitting if a break never lands. Before, a busy page could swallow the header breaks while the old check still passed, so the prompt failed `lineStructure` only at the content checkpoint. The compact-dock picker check now polls up to 6 seconds with forced frames, and its failure message says whether the picker opened, matched and closed.
