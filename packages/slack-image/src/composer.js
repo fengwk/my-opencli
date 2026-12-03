@@ -26,7 +26,7 @@ const WAITING = {
 const BACKSPACE = { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 };
 
 function normalize(text) {
-  return text.replace(/\s+/g, ' ').trim();
+  return text.replace(/\s+/g, ' ').trim().replace(/["'‘’“”]/g, '"');
 }
 
 // Serialized into the page. Every action checks the page first, and a mutation happens in the same synchronous task.
@@ -78,7 +78,8 @@ function composerTask({ action, url, avatarPrefix, deadline, prompt, names, mark
   const { editor, gallery, sends, enabledSends, files, inputs, text } = state;
   if (action === 'read') return { status: 'ok', text, files };
   if (action === 'focus') {
-    if (!selectAll && (normalize(text) || files.length)) return 'draft';
+    if (!selectAll && normalize(text)) return 'draft';
+    if (!selectAll && files.length) return 'draft:files';
     editor.focus();
     const selection = document.getSelection();
     if (!selection) return 'context';
@@ -102,25 +103,26 @@ function composerTask({ action, url, avatarPrefix, deadline, prompt, names, mark
     return 'removed';
   }
   if (action === 'mark') {
-    if (normalize(text) !== normalize(prompt) || files.length) return 'draft';
+    if (normalize(text) !== normalize(prompt)) return 'draft';
+    if (files.length) return 'draft:files';
     const [input] = inputs;
     if (inputs.length !== 1 || input.matches(':disabled') || (uploadCount > 1 && !input.multiple)) return 'upload';
     input.setAttribute(markerAttribute, marker);
     return 'marked';
   }
 
-  // 'ready' and 'send' require exactly this run's prompt and attachments, and exactly one enabled Send.
+  // 'ready' and 'send' require this run's prompt (modulo normalization), attachments, and exactly one enabled Send.
   const draft = normalize(text);
-  if (draft && draft !== normalize(prompt)) return 'draft';
-  if (!draft) return 'wait:prompt';
+  if (!draft && action === 'ready') return 'wait:prompt';
+  if (draft !== normalize(prompt)) return 'draft';
   const remaining = [...names];
   for (const name of files) {
     if (name === null) continue; // Slack can render a preview before its filename.
     const index = remaining.indexOf(name);
-    if (index === -1) return 'draft';
+    if (index === -1) return 'draft:files';
     remaining.splice(index, 1);
   }
-  if (files.length > names.length) return 'draft';
+  if (files.length > names.length) return 'draft:files';
   if (remaining.length || files.includes(null)) return 'wait:files';
   if (!sends.length) return 'wait:send-missing';
   if (!enabledSends.length) return 'wait:send-disabled';
@@ -131,11 +133,41 @@ function composerTask({ action, url, avatarPrefix, deadline, prompt, names, mark
   return 'clicked';
 }
 
+// Compare and excerpt by Unicode code point, not UTF-16 code unit.
+function describePromptDifference(expected, observed) {
+  const left = [...expected];
+  const right = [...observed];
+  let index = 0;
+  while (index < left.length && left[index] === right[index]) index++;
+  if (index === left.length && index === right.length) return '';
+
+  const character = char => char === undefined ? 'end of text' :
+    `${JSON.stringify(char)} U+${char.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
+  const excerpt = chars => JSON.stringify(chars.slice(Math.max(0, index - 9), index + 11).join(''));
+  return `at character ${index + 1}: expected ${character(left[index])}, Slack shows ${character(right[index])}. ` +
+    `Nearby text: expected ${excerpt(left)}, Slack shows ${excerpt(right)}.`;
+}
+
 class DraftChangedError extends CommandExecutionError {
-  constructor() {
-    super('The Slack composer no longer held exactly this run\'s prompt and attachments.',
-      'No message was sent. Do not prepare concurrent requests in the same Slack DM.');
+  constructor(message = 'The Slack composer no longer held exactly this run\'s prompt and attachments.') {
+    super(message, 'No message was sent. If the draft belongs to another request, run requests for this DM one at a time.');
   }
+}
+
+function promptChanged(prompt, text) {
+  const detail = describePromptDifference(normalize(prompt), normalize(text));
+  return new DraftChangedError(detail ? `The Slack composer text differs ${detail}` : undefined);
+}
+
+async function failAction(status, page, context, prompt) {
+  if (status !== 'draft') failStatus(status);
+  let state;
+  try {
+    state = await task(page, 'read', context);
+  } catch {
+    // The earlier check already refused to proceed; this read is only for diagnostics.
+  }
+  throw state?.status === 'ok' ? promptChanged(prompt, state.text) : new DraftChangedError();
 }
 
 function failStatus(status) {
@@ -144,7 +176,7 @@ function failStatus(status) {
     upload: 'Could not locate an empty Slack attachment input.',
     expired: 'Slack composer did not become ready before the deadline.',
   };
-  if (status === 'draft') throw new DraftChangedError();
+  if (status === 'draft:files') throw new DraftChangedError('The Slack composer contained unexpected attachments.');
   if (status === 'account') throw new AuthRequiredError('app.slack.com', 'The Slack account in Chrome does not match the verified DM context.');
   if (Object.hasOwn(WAITING, status)) throw new CommandExecutionError(WAITING[status], 'No message was sent.');
   throw new CommandExecutionError(messages[status] ?? 'Could not verify the Slack composer.', 'No message was sent.');
@@ -206,7 +238,7 @@ async function waitReady(page, context, props) {
     checkDeadline(context.deadline, started, status);
     status = await run(page, 'ready', context, props);
     if (status === 'ready') return;
-    if (!Object.hasOwn(WAITING, status)) failStatus(status);
+    if (!Object.hasOwn(WAITING, status)) await failAction(status, page, context, props.prompt);
     await pause(context.deadline);
   }
 }
@@ -267,14 +299,15 @@ async function clearComposer(page, context) {
 
 async function fillPrompt(page, context, prompt) {
   const focused = await run(page, 'focus', context, { selectAll: false });
-  if (focused !== 'focused') failStatus(focused);
+  if (focused !== 'focused') await failAction(focused, page, context, '');
   await typeText(page, prompt);
   const until = Math.min(context.deadline, Date.now() + TYPE_MS);
   do {
     await pause(until, 200);
     const state = await observe(page, context);
     const text = normalize(state.text);
-    if (state.files.length || (text && text !== normalize(prompt))) failStatus('draft');
+    if (text && text !== normalize(prompt)) throw promptChanged(prompt, state.text);
+    if (state.files.length) failStatus('draft:files');
     if (text) return;
   } while (Date.now() < until);
   throw new CommandExecutionError('Slack did not keep the typed prompt.', 'No message was sent.');
@@ -284,7 +317,7 @@ async function attach(page, context, prompt, uploads) {
   // CDP is a separate RPC; scope it to the input checked in this tab's DM.
   const marker = randomUUID();
   const status = await run(page, 'mark', context, { prompt, marker, markerAttribute: UPLOAD_MARKER, uploadCount: uploads.length });
-  if (status !== 'marked') failStatus(status);
+  if (status !== 'marked') await failAction(status, page, context, prompt);
   checkDeadline(context.deadline);
   try {
     await page.setFileInput(uploads.map(file => file.path), `input[${UPLOAD_MARKER}="${marker}"]`);
@@ -368,6 +401,8 @@ export async function sendPrompt(page, { url, identity, prompt, uploads = [], de
   }
   if (status === 'clicked') return 'clicked';
   // A structured status proves the page task returned before it clicked.
-  if (Object.hasOwn(WAITING, status) || ['context', 'account', 'draft', 'expired'].includes(status)) failStatus(status);
+  if (Object.hasOwn(WAITING, status) || ['context', 'account', 'draft', 'draft:files', 'expired'].includes(status)) {
+    await failAction(status, page, context, prompt);
+  }
   return 'unknown';
 }

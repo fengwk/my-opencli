@@ -154,6 +154,22 @@ describe('Slack DM composer', () => {
     expect(state.deletes).toBe(0);
   });
 
+  // Replay Slack's observed rewrites through fill, attachment marking, readiness and the atomic Send.
+  it.each([
+    ['CJK quotes', '测试引号：大字“哈尔滨站”与"长白山"和「天池」', '测试引号：大字“哈尔滨站“与”长白山“和「天池」'],
+    ['mixed quotes and apostrophes', `单引号'测试'与‘测试’，英文 don't，破折号--与—，省略号...与…，标准"quote"英文`,
+      '单引号‘测试‘与’测试’，英文 don’t，破折号--与—，省略号...与…，标准“quote”英文'],
+  ])('sends after Slack rewrites %s', async (_, prompt, rewritten) => {
+    const { page, state } = syntheticPage();
+    state.onType = current => { current.text = rewritten; };
+    await expect(sendPrompt(page, { ...options(), prompt, uploads: [image] })).resolves.toBe('clicked');
+    expect(state.typed).toEqual([prompt]);
+    expect(state.text).toBe(rewritten);
+    expect(state.uploads).toEqual([[image.path]]);
+    expect(state.clicks).toBe(1);
+    expect(state.reloads).toBe(0);
+  });
+
   // The selection-and-delete fallback covers an editor that ignores keyboard input.
   it('falls back to deleting the selection when keyboard input does not clear', async () => {
     const { page, state } = syntheticPage();
@@ -263,11 +279,13 @@ describe('Slack DM composer', () => {
   // Another client can sync a different draft while preparing; never reload and clear it.
   it('leaves a synced draft intact if it replaces the typed prompt', async () => {
     const { page, state } = syntheticPage();
-    state.onType = current => { current.text = 'someone else'; };
-    await expect(sendPrompt(page, options())).rejects.toThrow(/no longer held exactly/);
+    state.onType = current => { current.text = '😀 “长”'; };
+    const result = sendPrompt(page, { ...options(), prompt: '😀\n"站"' });
+    await expect(result).rejects.toThrow('at character 4: expected "站" U+7AD9, Slack shows "长" U+957F. Nearby text:');
+    await expect(result).rejects.toMatchObject({ hint: expect.stringMatching(/^No message was sent\. If /) });
     expect(state.reloads).toBe(0);
     expect(state.typed).toHaveLength(1);
-    expect(state.text).toBe('someone else');
+    expect(state.text).toBe('😀 “长”');
     expect(state.clicks).toBe(0);
   });
 
@@ -287,11 +305,31 @@ describe('Slack DM composer', () => {
       if (actionIs(js, 'mark')) state.text = 'another draft';
       return evaluate(js);
     });
-    await expect(sendPrompt(page, { ...options(), uploads: [image] })).rejects.toThrow(/no longer held exactly/);
+    await expect(sendPrompt(page, { ...options(), uploads: [image] })).rejects.toThrow(
+      'at character 1: expected "A" U+0041, Slack shows "a" U+0061.',
+    );
     expect(state.text).toBe('another draft');
     expect(page.setFileInput).not.toHaveBeenCalled();
     expect(state.reloads).toBe(0);
     expect(state.clicks).toBe(0);
+  });
+
+  // A failed diagnostic read must not obscure the refusal or cause a retry.
+  it('falls back to the generic draft error if a read after readiness fails', async () => {
+    const { page, state, evaluate } = syntheticPage();
+    let diagnosticReads = 0;
+    page.evaluate.mockImplementation(async js => {
+      if (actionIs(js, 'ready')) state.text += ' extra';
+      else if (state.text.endsWith(' extra') && actionIs(js, 'read')) {
+        diagnosticReads++;
+        throw new Error('connection lost');
+      }
+      return evaluate(js);
+    });
+    await expect(sendPrompt(page, options())).rejects.toThrow(/no longer held exactly/);
+    expect(diagnosticReads).toBe(1);
+    expect(state.reloads).toBe(0);
+    expect(actions(page, 'send')).toHaveLength(0);
   });
 
   it('times out without sending when Send never becomes enabled', async () => {
@@ -370,8 +408,8 @@ describe('Slack DM composer', () => {
     ['avatar host', { avatar: avatarUrl.replace('ca.slack-edge.com', 'other.slack-edge.com') }, /does not match/],
     ['avatar path', { avatar: avatarUrl.replace('U123', 'U1234') }, /does not match/],
     ['ambiguous composer', { editorCount: 2 }, /verify/],
-    ['changed prompt', { text: 'do not send' }, /no longer held exactly/],
-    ['unexpected attachment', { files: ['other.png'] }, /no longer held exactly/],
+    ['truncated prompt', { text: 'A “blue” bo' }, /at character 12: expected "x" U\+0078, Slack shows end of text/],
+    ['unexpected attachment', { files: ['other.png'] }, /contained unexpected attachments/],
     ['expired deadline', { now: Infinity }, /deadline/],
     ['invisible Send', { buttonHidden: true }, /did not show a visible Send/],
     ['disabled Send', { sendBlocked: true }, /Send button is disabled/],
