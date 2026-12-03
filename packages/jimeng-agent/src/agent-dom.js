@@ -289,6 +289,8 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
   let priorInPlaceRetry = false;
   let startAssetIndex = 0;
   let clearRefreshUsed = false;
+  let modalRecoveryUsed = false;
+  let submitAttempted = false;
   const mentionDebug = createMentionDebugSession(resolveMentionDebugOptions());
 
   // Always start with a fresh reload: chat history + leftover reference cards
@@ -305,6 +307,7 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
         const s = await probeJimengAgentSurface(page);
         console.error(`[jimeng-agent] surface modeText=${JSON.stringify(s.modeText)} dockText=${JSON.stringify(s.dockText)} agentSelected=${s.agentSelected} autoEnabled=${s.autoEnabled} videoSelected=${s.videoSelected} autoFromDock=${s.autoFromDock} autoPopupOpen=${s.autoPopupOpen} editorReady=${s.editorReady} fileInputs=${s.fileInputCount}`);
       }
+      await closeBlockingModals(page);
       if (startAssetIndex === 0) {
         await clearInitialDraftState(page);
       }
@@ -316,6 +319,7 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
       await closeVisiblePreferenceTooltip(page);
       await uploadReferenceAssets(page, preparedAssets, uploads, startAssetIndex);
       if (preparedAssets.length) await ensureGenerateTabVisible(page, workspaceUrl, workspaceTarget);
+      await closeBlockingModals(page);
       // Jimeng may insert an uploaded reference chip at the document start.
       // Match the established flow: clear that platform-added draft state
       // before writing the canonical prompt and its explicit @ mentions.
@@ -334,6 +338,7 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
       let submitted = false;
       let submitResult = null;
       if (canonical.submit) {
+        submitAttempted = true;
         submitResult = await submitPreparedGeneration(page, canonical, options);
         submitted = submitResult?.confirmation === 'ack_confirmed';
         if (!submitted) {
@@ -364,6 +369,23 @@ export async function prepareJimengAgentAsk(page, canonical, preparedAssets, opt
       break;
     } catch (err) {
       const failure = normalizePreparationError(err, uploads.length);
+      // A promotion modal can mount seconds after load, between two checks,
+      // and take the clicks of whatever step runs then. If one is open now,
+      // close it (this browser profile then stops showing it) and restart
+      // from a fresh reload once, outside the caller's retry budget. Once the
+      // submit step has started, its own rules decide: a paid send must never
+      // be repeated from here.
+      if (!modalRecoveryUsed && !submitAttempted) {
+        const { dismissed } = await dismissBlockingModals(page).catch(() => ({ dismissed: [] }));
+        if (dismissed.length) {
+          modalRecoveryUsed = true;
+          priorInPlaceRetry = false;
+          startAssetIndex = 0;
+          uploads.splice(0);
+          workspaceTarget = await openWorkspace(page, workspaceUrl);
+          continue;
+        }
+      }
       // Only an upload resume needs surface evidence. A tab-identity failure,
       // in particular, must not read the editor on an unverified target.
       const surface = failure.phase === 'upload' && failure.retryable && retriesUsed < (canonical.retry ?? 0)
@@ -2806,6 +2828,97 @@ async function closeVisibleListbox(page) {
   await page.sleep(0.1);
 }
 
+// Jimeng announces features in closable Arco modals that mount some seconds
+// after load (live 2026-12-03: the desktop canvas / local Agent promotion).
+// The mask covers the composer, so clicks meant for the editor land on it and
+// the reference picker cannot be closed. A browser profile remembers the
+// dismissal only locally; an automation profile that never closes the modal
+// sees it again after every reload. Close it with its own close icon. A modal
+// that holds a composer or a file input belongs to the flow and is left alone.
+const BLOCKING_MODAL_CLOSE_SECONDS = 3;
+const BLOCKING_MODAL_ESCAPE_SECONDS = 1.5;
+const BLOCKING_MODAL_LIMIT = 3;
+
+const BLOCKING_MODAL_VISIBLE_SCRIPT = `
+    const visible = (el) => {
+      if (!(el instanceof HTMLElement)) return false;
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };`;
+
+// Lists the visible closable modals by text and marks the first close icon.
+// Closing is judged by the text: a re-render may replace the marked node
+// while the modal stays open.
+function blockingModalScript(marker) {
+  return `(() => {
+    ${BLOCKING_MODAL_VISIBLE_SCRIPT}
+    const texts = [];
+    let marked = null;
+    for (const wrapper of document.querySelectorAll('.lv-modal-wrapper')) {
+      if (!visible(wrapper)) continue;
+      const dialog = wrapper.querySelector('[role="dialog"]');
+      const close = wrapper.querySelector('.lv-modal-close-icon');
+      if (!dialog || !close || !visible(close)) continue;
+      if (wrapper.querySelector(${JSON.stringify(EDITOR_SELECTOR)})
+        || wrapper.querySelector(${JSON.stringify(FILE_INPUT_SELECTOR)})) continue;
+      const text = (dialog.innerText || dialog.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+      texts.push(text);
+      if (marked === null && ${JSON.stringify(Boolean(marker))}) {
+        close.setAttribute(${JSON.stringify(TARGET_ATTR)}, ${JSON.stringify(marker || '')});
+        marked = text;
+      }
+    }
+    return { texts, marked };
+  })()`;
+}
+
+async function waitForBlockingModalClosed(page, text, seconds) {
+  const deadline = Date.now() + seconds * 1000;
+  do {
+    const state = await page.evaluate(blockingModalScript(null));
+    if (!(Array.isArray(state?.texts) && state.texts.includes(text))) return true;
+    await page.sleep(0.15);
+  } while (Date.now() < deadline);
+  return false;
+}
+
+/**
+ * Close visible, closable Jimeng modals that cover the workspace. Returns the
+ * dismissed dialog texts and, when one stays open, its text as `blocked`.
+ */
+export async function dismissBlockingModals(page) {
+  const dismissed = [];
+  for (let index = 0; index < BLOCKING_MODAL_LIMIT; index += 1) {
+    const marker = nextMarker('blocking-modal');
+    const found = await page.evaluate(blockingModalScript(marker));
+    const text = found?.marked;
+    if (typeof text !== 'string') return { dismissed, blocked: null };
+    await page.click(`[${TARGET_ATTR}="${marker}"]`).catch(() => null);
+    let closed = await waitForBlockingModalClosed(page, text, BLOCKING_MODAL_CLOSE_SECONDS);
+    if (!closed && typeof page.nativeKeyPress === 'function') {
+      await page.nativeKeyPress('Escape');
+      closed = await waitForBlockingModalClosed(page, text, BLOCKING_MODAL_ESCAPE_SECONDS);
+    }
+    if (!closed) return { dismissed, blocked: text };
+    dismissed.push(text);
+  }
+  return { dismissed, blocked: null };
+}
+
+async function closeBlockingModals(page) {
+  const { dismissed, blocked } = await dismissBlockingModals(page);
+  if (blocked !== null) {
+    throw phaseError(
+      'surface',
+      `A Jimeng dialog stayed open over the workspace: ${JSON.stringify(blocked)}`,
+      'No generation was submitted. Close the visible Jimeng dialog manually, then retry.',
+    );
+  }
+  return dismissed;
+}
+
 export async function closeVisiblePreferenceTooltip(page) {
   // Jimeng keeps the preference card open after the switch / radio are
   // configured. That overlays the upload card and the composer, which blocks
@@ -3651,20 +3764,30 @@ async function confirmImagesInMentionPicker(page, sources) {
   } finally {
     // Clicking the editor closes the toolbar picker without selecting an
     // asset, typing a query or activating the adjacent Generate control.
-    const marker = nextMarker('close-reference-picker');
-    const marked = await page.evaluate(`(() => {
-      ${buildPromptEditorLocatorScript()}
-      const editor = findPromptEditor();
-      if (!editor) return false;
-      editor.setAttribute(${JSON.stringify(TARGET_ATTR)}, ${JSON.stringify(marker)});
-      return true;
-    })()`);
-    if (marked) {
+    for (let round = 0; round < 2; round += 1) {
+      if (round > 0) {
+        // A modal that mounted while the picker was open takes the editor
+        // click on its mask. Close it, then click the editor once more.
+        const { dismissed } = await dismissBlockingModals(page);
+        if (!dismissed.length) break;
+        lastMentionPickerCheck.dismissedModals = dismissed;
+      }
+      const marker = nextMarker('close-reference-picker');
+      const marked = await page.evaluate(`(() => {
+        ${buildPromptEditorLocatorScript()}
+        const editor = findPromptEditor();
+        if (!editor) return false;
+        editor.setAttribute(${JSON.stringify(TARGET_ATTR)}, ${JSON.stringify(marker)});
+        return true;
+      })()`);
+      if (!marked) break;
       await page.click(`[${TARGET_ATTR}="${marker}"]`);
+      let menuOpen = true;
       const deadline = Date.now() + 1_500;
       do {
         const after = await collectContentCheckpointSnapshot(page);
         if (!after.menuVisible) {
+          menuOpen = false;
           closed = after.surfaceReady && after.rawAt === before.rawAt
             && JSON.stringify(after.editorLines) === JSON.stringify(before.editorLines)
             && JSON.stringify(after.observedMentionLabels) === JSON.stringify(before.observedMentionLabels);
@@ -3672,6 +3795,7 @@ async function confirmImagesInMentionPicker(page, sources) {
         }
         await page.sleep(0.15);
       } while (Date.now() < deadline);
+      if (!menuOpen) break;
     }
     lastMentionPickerCheck.closed = closed;
   }
@@ -3684,6 +3808,7 @@ async function confirmImagesInMentionPicker(page, sources) {
  */
 export async function runContentCheckpoint(page, agentPrompt, assets, options = {}) {
   const expectations = buildCheckpointExpectations(agentPrompt, assets);
+  await closeBlockingModals(page);
   const dock = await collectDockReferenceSnapshot(page);
   const visibleReferenceCount = countVisibleMediaReferences(dock.cards);
   const hiddenImages = getHiddenImageSources(dock, visibleReferenceCount, assets, options.uploads);
@@ -3715,6 +3840,7 @@ export async function runContentCheckpoint(page, agentPrompt, assets, options = 
       observedLabels: snapshot.observedMentionLabels,
       rawAt: snapshot.rawAt,
       menuVisible: snapshot.menuVisible,
+      picker: hiddenImages ? lastMentionPickerCheck : null,
     };
     throw phaseError(
       'checkpoint',
@@ -3876,6 +4002,9 @@ export async function submitPreparedGeneration(page, canonicalOrAssetId, options
 
   // 1. Page capabilities check for submit
   assertSubmitCapabilities(page);
+  // A modal mounted after the checkpoint would take the generate click on its
+  // mask. Nothing has been sent yet, so a stuck modal fails as not submitted.
+  await closeBlockingModals(page);
 
   // 2. Start network capture for conversation endpoint
   const captureStarted = await page.startNetworkCapture(JIMENG_CONVERSATION_PATH).catch(() => false);

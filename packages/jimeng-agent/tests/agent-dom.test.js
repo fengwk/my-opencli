@@ -18,6 +18,7 @@ import {
   closeVisiblePreferenceTooltip,
   collectContentCheckpointSnapshot,
   configureAutoVideoPreference,
+  dismissBlockingModals,
   findSpacedNeedleRange,
   getComposerClearState,
   getMentionState,
@@ -128,6 +129,8 @@ function createPreferencePage(options = {}) {
       ${state.open ? `<div role="tooltip">${state.kind === 'legacy' ? legacyPanel : currentPanel}</div>` : ''}
       ${state.referenceMenuOpen ? state.referenceMenuHtml : ''}
       ${state.chatHtml || ''}
+      ${state.modalHtml || ''}
+      ${state.flowModalHtml || ''}
     </body></html>`);
     const wrappers = new WeakMap();
     HTMLElement = class {
@@ -205,7 +208,13 @@ function createPreferencePage(options = {}) {
     if (control === state.throwControl) throw new Error('target replaced');
     if (control === 'dock') state.open = !state.open;
     if (control === 'reference-menu') state.referenceMenuOpen = true;
-    if (control === 'editor') state.referenceMenuOpen = false;
+    // A modal mask takes clicks meant for the editor.
+    if (control === 'editor' && !state.modalHtml) state.referenceMenuOpen = false;
+    if (control === 'modal-close' && !state.modalStuck) state.modalHtml = '';
+    if (control === state.modalOnControl) {
+      state.modalHtml = state.modalOnControlHtml;
+      state.modalOnControl = '';
+    }
     if (control !== state.blocked) {
       if (control === 'video') state.video = true;
       if (control === 'model') state.model = true;
@@ -239,6 +248,7 @@ function createPreferencePage(options = {}) {
     },
     async nativeKeyPress(key) {
       if (key === 'Escape' && !state.ignoreEscape) state.open = false;
+      if (key === 'Escape') state.keys = [...(state.keys || []), key];
       render();
     },
     async sleep(seconds) { now += Math.max(10, seconds * 1000); },
@@ -345,10 +355,11 @@ describe('jimeng-agent/agent-dom — compact reference checkpoint', () => {
     kind: 'image', label: `图片${i + 1}`, previewSrc: `blob:image-${i + 1}`,
   }));
 
-  function makePage({ options = uploads, chipSrc = uploads[1].previewSrc, legacyMore = false } = {}) {
+  function makePage({ options = uploads, chipSrc = uploads[1].previewSrc, legacyMore = false, ...extra } = {}) {
     // The compact dock shows first + latest + a slot, but 图片2 still exists
     // in the picker. Include an uploaded asset not mentioned in the prompt.
     return createPreferencePage({
+      ...extra,
       referenceStripHtml: `<div class="references-test"><div class="reference-group-test" style="--reference-count: 3;">
         <div class="reference-item-test" data-index="0"><img src="blob:image-1"></div>
         <div class="reference-item-test" data-index="1"><img src="blob:image-3">${legacyMore ? '<span class="collapsed-more-entry-test"></span>' : ''}</div>
@@ -389,6 +400,70 @@ describe('jimeng-agent/agent-dom — compact reference checkpoint', () => {
       new RegExp(`referenceCount.*"pickerConfirmed":${pickerConfirmed},"chipSourcesMatch":false`),
     );
     expect(clicks).toEqual(['reference-menu', 'editor']);
+  });
+
+  // Live (2026-12-03): Jimeng's desktop-canvas promotion covered the composer.
+  // The editor click that closes the picker landed on the mask, so every
+  // compact-dock submission failed with referenceCount + noMentionMenu.
+  const promotionModal = `<div class="lv-modal-wrapper lv-modal-wrapper-align-center"><div class="lv-modal lv-modal-closable" role="dialog">
+    <span class="lv-modal-close-icon" data-control="modal-close"></span>
+    <div class="lv-modal-content">桌面端全能画布、本地 Agent 、直连本地文件夹<button>立即体验</button></div>
+  </div></div>`;
+
+  it('closes a promotion modal over the composer before confirming hidden images', async () => {
+    const { page, clicks } = makePage({ modalHtml: promotionModal });
+    const report = await runContentCheckpoint(page, '参考@图片2', uploads, { uploads });
+    expect(report.observed).toMatchObject({ referenceCount: 3, mentionLabels: ['图片2'] });
+    expect(clicks).toEqual(['modal-close', 'reference-menu', 'editor']);
+  });
+
+  it('closes a modal that mounts while the picker is open, then closes the picker', async () => {
+    const { page, clicks } = makePage({ modalOnControl: 'reference-menu', modalOnControlHtml: promotionModal });
+    const report = await runContentCheckpoint(page, '参考@图片2', uploads, { uploads });
+    expect(report.observed.referenceCount).toBe(3);
+    expect(clicks).toEqual(['reference-menu', 'editor', 'modal-close', 'editor']);
+  });
+
+  it('fails before the picker as not submitted when the modal stays open', async () => {
+    const { page, clicks, state } = makePage({ modalHtml: promotionModal, modalStuck: true });
+    await expect(runContentCheckpoint(page, '参考@图片2', uploads, { uploads })).rejects.toMatchObject({
+      phase: 'surface',
+      message: expect.stringContaining('A Jimeng dialog stayed open over the workspace: "桌面端全能画布'),
+      hint: expect.stringContaining('No generation was submitted.'),
+    });
+    expect(clicks).toEqual(['modal-close']);
+    expect(state.keys).toEqual(['Escape']);
+  });
+
+  it('reports the picker check when the picker cannot be closed', async () => {
+    const { page } = makePage({ modalOnControl: 'reference-menu', modalOnControlHtml: promotionModal, modalStuck: true });
+    await expect(runContentCheckpoint(page, '参考@图片2', uploads, { uploads })).rejects.toThrow(
+      /"pickerConfirmed":false.*"picker":\{"expected":3,"opened":true,.*"matched":true,"closed":false/,
+    );
+  });
+});
+
+describe('jimeng-agent/agent-dom — blocking modals', () => {
+  const modal = (control, body) => `<div class="lv-modal-wrapper"><div class="lv-modal lv-modal-closable" role="dialog">
+    <span class="lv-modal-close-icon" data-control="${control}"></span>${body}</div></div>`;
+
+  it('closes a closable promotion modal and leaves a modal that holds a file input alone', async () => {
+    const { page, clicks, state } = createPreferencePage({
+      modalHtml: modal('modal-close', '桌面端全能画布 <button>立即体验</button>'),
+      flowModalHtml: modal('flow-modal-close', '上传参考 <input type="file">'),
+    });
+    expect(await dismissBlockingModals(page)).toEqual({ dismissed: ['桌面端全能画布 立即体验'], blocked: null });
+    expect(clicks).toEqual(['modal-close']);
+    expect(state.flowModalHtml).toContain('flow-modal-close');
+  });
+
+  it('does nothing when no modal is visible', async () => {
+    const { page, clicks } = createPreferencePage({
+      modalHtml: `<div class="lv-modal-wrapper" style="display: none"><div class="lv-modal" role="dialog">
+        <span class="lv-modal-close-icon" data-control="modal-close"></span>旧公告</div></div>`,
+    });
+    expect(await dismissBlockingModals(page)).toEqual({ dismissed: [], blocked: null });
+    expect(clicks).toEqual([]);
   });
 });
 
@@ -2104,7 +2179,10 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
     uploadSnapshot = null,
     pickerReferences = null,
     generationPage = null,
+    surfaceReady = () => true,
+    modalOnAttempts = [],
   } = {}) {
+    let modalOpen = false;
     let uploadCount = 0;
     let uploadPoll = 0;
     let referenceCount = 0;
@@ -2124,6 +2202,7 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
       goto: vi.fn(async (url) => {
         openWorkspaceCalls.push(url);
         workspaceWindow = {};
+        modalOpen = modalOnAttempts.includes(openWorkspaceCalls.length);
       }),
       sleep: vi.fn(async (seconds) => {
         simulatedTime += Math.max(10, Math.round((seconds || 0.5) * 1000));
@@ -2132,6 +2211,7 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
         clicks.push(sel);
         if (sel.includes('mention-at-')) pickerOpen = true;
         if (sel.includes('close-reference-picker-')) pickerOpen = false;
+        if (sel.includes('blocking-modal-')) modalOpen = false;
         return { ok: true };
       }),
       nativeClick: vi.fn(async () => ({})),
@@ -2159,6 +2239,10 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
       evaluate: vi.fn(async (expr) => {
         if (expr.includes('__opencliJimengWorkspace_')) {
           return Function('window', 'document', `return ${expr}`)(workspaceWindow, { readyState: 'complete' });
+        }
+        if (expr.includes('.lv-modal-wrapper')) {
+          const texts = modalOpen ? ['桌面端全能画布 立即体验'] : [];
+          return { texts, marked: modalOpen && expr.includes('jimeng-blocking-modal-') ? texts[0] : null };
         }
         if (pickerReferences && expr.includes('const referenceLists')) {
           return pickerOpen ? pickerReferences(uploadCount) : [];
@@ -2195,9 +2279,9 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
             autoFromDock: true,
             autoPopupOpen: false,
             editorCount: 1,
-            editorReady: true,
+            editorReady: surfaceReady(openWorkspaceCalls.length),
             fileInputCount: 1,
-            ready: true,
+            ready: surfaceReady(openWorkspaceCalls.length),
             referenceCount: 0,
           };
         }
@@ -2306,6 +2390,34 @@ describe('jimeng-agent/agent-dom — prepareJimengAgentAsk submit orchestration'
     expect(page.evaluate.mock.calls.some(([expr]) => expr.startsWith('(function inspectRecord('))).toBe(false);
     expect(page.clicks.some((c) => c.includes('submit'))).toBe(false);
     expect(page.selectTab).not.toHaveBeenCalled(); // Already visible: leave tab selection alone.
+  });
+
+  // Live (2026-12-03): the promotion modal mounts seconds after load, after
+  // the first check, and takes the clicks of whatever step runs then.
+  it('closes a modal found after a failed step and restarts once outside the retry budget', async () => {
+    const page = createOrchestrationPageMock({ surfaceReady: (attempt) => attempt > 1, modalOnAttempts: [1] });
+    const result = await prepareJimengAgentAsk(page, {
+      workspace: '11718040705548',
+      assetId: ASSET_ID,
+      agentPrompt: `prompt text 资产编号：${ASSET_ID}`,
+      submit: false,
+      retry: 0,
+    }, []);
+    expect(result).toMatchObject({ status: 'prepared', retryUsed: 0, checkpointOk: true });
+    expect(page.openWorkspaceCalls).toHaveLength(2);
+    expect(page.clicks.filter((c) => c.includes('blocking-modal-'))).toHaveLength(1);
+  });
+
+  it('uses the modal restart only once', async () => {
+    const page = createOrchestrationPageMock({ surfaceReady: () => false, modalOnAttempts: [1, 2] });
+    await expect(prepareJimengAgentAsk(page, {
+      workspace: '11718040705548',
+      assetId: ASSET_ID,
+      agentPrompt: `prompt text 资产编号：${ASSET_ID}`,
+      submit: false,
+      retry: 0,
+    }, [])).rejects.toThrow(/JIMENG_PREPARE_FAILED/);
+    expect(page.openWorkspaceCalls).toHaveLength(2);
   });
 
   function imageUploadCards(count, { emptyLast = false } = {}) {
