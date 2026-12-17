@@ -135,11 +135,14 @@ function slackUi({ action, expected, selector, heading, messageTs, replyTs, file
   const panel = qa(document, 'threads_flexpane');
   const rows = panel ? all(panel, '[data-qa="virtual-list-item"][id]') : [];
   const root = document.getElementById(`${prefix}${messageTs}`);
+  const primaryRoot = document.getElementById(rowId(messageTs));
+  const primaryAuthor = primaryRoot && pane?.contains(primaryRoot) && authorId(sender(primaryRoot));
+  if (primaryAuthor && primaryAuthor !== userId) return { state: 'wrong-author' };
+  const ownRoot = primaryAuthor === userId;
+  // Only a rendering hint. Never select a file or a different Thread by this count.
+  const counter = ownRoot && qa(primaryRoot, 'reply_bar_count');
+  const reported = counter && visible(counter) ? Number(counter.textContent.match(/\d+/)?.[0] ?? 0) : 0;
   if (!root || !panel?.contains(root)) {
-    const primaryRoot = document.getElementById(rowId(messageTs));
-    const primaryAuthor = primaryRoot && pane?.contains(primaryRoot) && authorId(sender(primaryRoot));
-    if (primaryAuthor && primaryAuthor !== userId) return { state: 'wrong-author' };
-    const ownRoot = primaryAuthor === userId;
     const button = ownRoot && ['reply_bar_count', 'start_thread'].map(name => primaryRoot.querySelector(`button[data-qa="${name}"]`))
       .find(control => visible(control) && !control.disabled && control.getAttribute('aria-disabled') !== 'true');
     if (action === 'open' && button && Date.now() < stop) {
@@ -157,20 +160,22 @@ function slackUi({ action, expected, selector, heading, messageTs, replyTs, file
       }
     }
     const stale = rows.some(row => /^D[A-Z0-9]+-\d{1,16}\.\d{6}-thread-list-Thread_\d{1,16}\.\d{6}$/.test(row.id) && !row.id.startsWith(prefix));
-    const reloadable = atRoute && (stale || (openedDocument !== undefined && openedDocument === performance.timeOrigin));
+    const reloadable = atRoute && (stale || reported > 0 || (openedDocument !== undefined && openedDocument === performance.timeOrigin));
     if (action === 'reload' && reloadable && Date.now() < stop) return reload();
-    return { state: !atRoute ? 'route' : stale ? 'stale' : 'missing', openable: !!button, hoverable: ownRoot, reloadable };
+    return { state: !atRoute ? 'route' : stale ? 'stale' : 'missing', openable: !!button, hoverable: ownRoot, reloadable, reported, displayed: 0 };
   }
   const rootAuthor = authorId(sender(root));
   if (!rootAuthor) return { state: 'loading' };
   if (rootAuthor !== userId) return { state: 'wrong-author' };
   if (action === 'open' || action === 'reload' || action === 'locate-thread') return { state: 'matched' };
   let author;
+  let displayed = 0;
   // Compact replies omit the author only in adjacent rows of the same sender group.
   for (const row of rows) {
     if (!row.id.startsWith(prefix)) continue;
     const ts = row.id.slice(prefix.length);
     if (ts === messageTs || !tsPattern.test(ts)) { author = undefined; continue; }
+    displayed++;
     const who = sender(row);
     if (who) {
       const id = authorId(who);
@@ -199,7 +204,7 @@ function slackUi({ action, expected, selector, heading, messageTs, replyTs, file
     return { state: 'download-ready', url: links[0].href };
   }
   if (action === 'refresh-thread' && Date.now() < stop) return atRoute ? reload() : { state: 'route' };
-  return { state: 'matched' };
+  return { state: 'matched', reported, displayed };
 }
 
 async function inspect(page, args) {
@@ -356,6 +361,7 @@ export async function waitForReply(page, target, messageTs, deadline) {
   let oldDocument;
   let verifiedThread = false;
   let recheckedReply = false;
+  let gap;
   const recheckAt = stop - Math.min(REPLY_RECHECK_MS, Math.floor((stop - started) / 4));
   let settleUntil = started + UI_SETTLE_MS;
   const readThread = async () => {
@@ -382,7 +388,12 @@ export async function waitForReply(page, target, messageTs, deadline) {
     }
     const matched = state?.state === 'matched';
     verifiedThread ||= matched;
-    if (matched && !reloaded && !recheckedReply && Date.now() >= recheckAt) {
+    // Give Slack a full poll to catch up. New rows or a changed count reset the grace period.
+    const { reported, displayed } = state ?? {};
+    if (!(reported > displayed)) gap = undefined;
+    else if (reported !== gap?.reported || displayed !== gap.displayed) gap = { reported, displayed, since: Date.now() };
+    const stalled = gap && Date.now() - gap.since >= POLL_MS;
+    if (matched && !reloaded && !recheckedReply && (stalled || Date.now() >= recheckAt)) {
       // A mounted Thread can stop receiving new replies. Re-read the verified route once before giving up.
       recheckedReply = true;
       const result = await inspect(page, { ...args, action: 'refresh-thread' });
@@ -396,8 +407,10 @@ export async function waitForReply(page, target, messageTs, deadline) {
         continue;
       }
       if (result?.state === 'route' && !navigated) {
-        // Slack can open a verified panel without updating the URL. Use the permalink only for recovery.
+        // Give the permalink its own chance to render before spending the single reload.
         navigated = true;
+        gap = undefined;
+        recheckedReply = false;
         await goto(page, url);
         settleUntil = Date.now() + UI_SETTLE_MS;
         continue;
@@ -438,8 +451,10 @@ export async function waitForReply(page, target, messageTs, deadline) {
     const interval = !matched && now < settleUntil ? Math.min(UI_POLL_MS, settleUntil - now) : POLL_MS;
     if (now < stop) await delay(Math.min(interval, stop - now));
   }
+  const hint = verifiedThread ? 'Slack did not show an image in the verified original Thread before the deadline.' :
+    'Slack did not display the verified original Thread.';
   throw new TimeoutError('Waiting for the first Slack image reply', Math.ceil((Date.now() - started) / 1000),
-    verifiedThread ? 'Slack did not show an image in the verified original Thread before the deadline.' : 'Slack did not display the verified original Thread.');
+    gap ? `${hint} DM reports ${gap.reported} replies; Thread displayed ${gap.displayed}. Check whether Slack finished loading the original Thread.` : hint);
 }
 
 export async function downloadReplyFile(page, target, messageTs, replyTs, fileId, deadline) {

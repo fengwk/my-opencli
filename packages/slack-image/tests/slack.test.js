@@ -220,6 +220,49 @@ describe('browser-only Slack thread', () => {
     expect(page.goto.mock.calls).toEqual([[dm], [canonical]]);
   });
 
+  // The DM already has two replies, but Slack may mount only the prompt or the first text reply.
+  it.each([0, 1])('recovers a stalled inline Thread showing %i of two replies before the late recheck', async count => {
+    const panel = `<div data-qa="threads_flexpane">${row(root, sender('UME', 'me'))}${
+      count ? row(replyTs, sender('UBOT', 'dot', true) + 'working') : ''}</div>`;
+    vi.useFakeTimers();
+    const dmReplies = mainPrompt.replace('></button>', '>2 replies</button>');
+    const { page, reload, setHtml, click } = browser(header + dmReplies + panel, dm);
+    const start = Date.now();
+    reload.mockImplementationOnce(() => setHtml(header + thread()));
+    const result = waitForReply(page, target, root, start + 420_000);
+    await vi.runAllTimersAsync();
+    await expect(result).resolves.toMatchObject({ replyTs, ids: ['F1', 'F2'] });
+    expect(Date.now() - start).toBeLessThan(60_000);
+    expect(page.goto).toHaveBeenCalledExactlyOnceWith(canonical);
+    expect(reload).toHaveBeenCalledExactlyOnceWith(canonical);
+    expect(click).not.toHaveBeenCalled();
+  });
+
+  // Slack sometimes mounts the replies during the next render. Avoid disturbing such a Thread.
+  it('allows the matching panel to catch up before navigating or refreshing', async () => {
+    vi.useFakeTimers();
+    const dmReplies = mainPrompt.replace('></button>', '>2 replies</button>');
+    const { page, setHtml, reload } = browser(header + dmReplies + freshNoReply, dm);
+    setTimeout(() => setHtml(header + dmReplies + thread()), 1000);
+    const result = waitForReply(page, target, root, Date.now() + 60_000);
+    await vi.runAllTimersAsync();
+    await expect(result).resolves.toMatchObject({ ids: ['F1', 'F2'] });
+    expect(page.goto).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  // A reply count is evidence of missing rows, not proof that a Bot attachment exists.
+  it('reports a persistent DM/Thread discrepancy without following another prompt or refreshing twice', async () => {
+    vi.useFakeTimers();
+    const { page, reload } = browser(header + mainPrompt.replace('></button>', '>2 replies</button>') + freshNoReply);
+    const result = expect(waitForReply(page, target, root, Date.now() + 45_000)).rejects.toMatchObject({
+      hint: expect.stringContaining('DM reports 2 replies; Thread displayed 0'),
+    });
+    await vi.runAllTimersAsync();
+    await result;
+    expect(reload).toHaveBeenCalledExactlyOnceWith(canonical);
+  });
+
   // Keep the polling cadence and overall cap; a valid root is not proof that the page is receiving updates.
   it('rechecks a verified but empty Thread once and still times out after 300s', async () => {
     vi.useFakeTimers();
