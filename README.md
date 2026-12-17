@@ -2,6 +2,12 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.91
+
+- `slack-image generate` and `wait` recover earlier when the original DM shows replies missing from the Thread. After a full poll without progress the plugin revisits the original permalink and can refresh once. Persistent discrepancies are reported in the timeout hint. It never resends or switches to another message.
+- Local validation: 72 test files, 1314 tests passed. Two read-only `wait` calls on previously generated images retrieved files with the expected SHA-256 hashes. The intermittent stall was reproduced in fixtures rather than the live rerun.
+- All six plugins are aligned at `0.1.91`; only `slack-image` behavior changes. Update the installed plugins on Hub and refresh the command catalog.
+
 ## v0.1.90
 
 - `jimeng-agent video` closes promotion modals that cover the Agent composer. On 2026-12-03 Jimeng began showing a closable full-screen promotion (`桌面端全能画布、本地 Agent 、直连本地文件夹` / `立即体验`) a few seconds after each load. Only the browser profile remembers that it was closed, so the Hub automation profile, which never closed it, saw it after every reload. Its mask took the editor click that closes the reference picker, so every submission with three or more images failed the content checkpoint with `referenceCount, noMentionMenu` (`pickerConfirmed: false`, `menuVisible: true`), and an earlier click could also miss the preference card. Nothing was submitted and no credits were spent.
