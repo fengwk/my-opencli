@@ -263,6 +263,45 @@ describe('browser-only Slack thread', () => {
     expect(reload).toHaveBeenCalledExactlyOnceWith(canonical);
   });
 
+  // Production failure 2026-12-24: a text reply spent the refresh early, then the image arrived at 137s in a panel
+  // that stayed frozen until timeout, although reopening the DM showed it at once.
+  it.each([['matched panel', freshNoReply], ['closed panel', '']])('reopens the DM when a later reply is missing after the refresh was spent (%s)', async (_name, stuck) => {
+    vi.useFakeTimers();
+    const replies = count => mainPrompt.replace('></button>', `>${count} replies</button>`);
+    const { page, location, reload, setHtml } = browser(header + replies(1) + freshNoReply);
+    const start = Date.now();
+    let posted = false;
+    reload.mockImplementation(() => setHtml(header + replies(1) + `<div data-qa="threads_flexpane">${row(root, sender('UME', 'me'))}${row(replyTs, sender('UBOT', 'dot', true) + 'working')}</div>`));
+    setTimeout(() => { posted = true; setHtml(header + replies(2) + stuck); }, 137_000);
+    page.goto.mockImplementation(async url => {
+      location.href = url;
+      if (posted && url === dm) setHtml(header + replies(2) + thread());
+    });
+    const result = waitForReply(page, target, root, start + 420_000);
+    await vi.runAllTimersAsync();
+    await expect(result).resolves.toMatchObject({ replyTs, ids: ['F1', 'F2'] });
+    expect(reload).toHaveBeenCalledOnce();
+    expect(page.goto).toHaveBeenCalledExactlyOnceWith(dm);
+    expect(Date.now() - start).toBeLessThan(170_000);
+  });
+
+  // Reopening is spaced out and stops at the reply deadline, so it cannot fight other runs for the foreground.
+  it('spaces out DM reopening while replies stay missing and keeps the 300s limit', async () => {
+    vi.useFakeTimers();
+    const { page, location } = browser(header + mainPrompt.replace('></button>', '>2 replies</button>') + freshNoReply);
+    const start = Date.now();
+    const opened = [];
+    page.goto.mockImplementation(async url => { location.href = url; if (url === dm) opened.push(Date.now() - start); });
+    const result = expect(waitForReply(page, target, root, start + 420_000)).rejects.toMatchObject({
+      message: expect.stringContaining('300s'), hint: expect.stringContaining('DM reports 2 replies; Thread displayed 0'),
+    });
+    await vi.runAllTimersAsync();
+    await result;
+    expect(opened.length).toBeGreaterThan(1);
+    expect(opened.length).toBeLessThanOrEqual(6);
+    expect(opened.every((time, i) => !i || time - opened[i - 1] >= 45_000)).toBe(true);
+  });
+
   // Keep the polling cadence and overall cap; a valid root is not proof that the page is receiving updates.
   it('rechecks a verified but empty Thread once and still times out after 300s', async () => {
     vi.useFakeTimers();

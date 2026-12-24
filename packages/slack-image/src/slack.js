@@ -16,6 +16,7 @@ const UI_SETTLE_MS = 3000;
 const UI_POLL_MS = 350;
 const THREAD_TOOLBAR_MS = 1500;
 const INLINE_THREAD_SETTLE_MS = 8000;
+const DM_REOPEN_MS = 45_000;
 
 function slackUrl(input) {
   try {
@@ -361,6 +362,7 @@ export async function waitForReply(page, target, messageTs, deadline) {
   let oldDocument;
   let verifiedThread = false;
   let recheckedReply = false;
+  let reopenedAt;
   let gap;
   const recheckAt = stop - Math.min(REPLY_RECHECK_MS, Math.floor((stop - started) / 4));
   let settleUntil = started + UI_SETTLE_MS;
@@ -416,10 +418,20 @@ export async function waitForReply(page, target, messageTs, deadline) {
         continue;
       }
     }
-    const inline = state?.state === 'route' && !navigated && !reloaded;
+    if (stalled && (reloaded || recheckedReply) && (reopenedAt === undefined || Date.now() - reopenedAt >= DM_REOPEN_MS)) {
+      // A text reply can spend the refresh before the image arrives. Start over from the DM, as `wait` does.
+      reopenedAt = Date.now();
+      navigated = attemptedInlineOpen = attemptedRouteOpen = false;
+      openedDocument = gap = undefined;
+      await goto(page, conversationUrl(target));
+      settleUntil = Date.now() + UI_SETTLE_MS;
+      continue;
+    }
+    const mayOpen = !reloaded || reopenedAt !== undefined;
+    const inline = state?.state === 'route' && !navigated && mayOpen;
     const canOpen = inline ? !attemptedInlineOpen && (state.openable || state.hoverable) :
       !attemptedRouteOpen && state?.openable && Date.now() >= settleUntil;
-    if (openedDocument === undefined && !reloaded && canOpen) {
+    if (openedDocument === undefined && mayOpen && canOpen) {
       // A miss before navigation must not rule out a button that only appears on the Thread route.
       if (inline) attemptedInlineOpen = true;
       else attemptedRouteOpen = true;
