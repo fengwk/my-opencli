@@ -2,6 +2,11 @@
 
 Personal OpenCLI plugins, installed via the official plugin mechanism.
 
+## v0.1.92
+
+- `slack-image generate` and `wait` no longer time out when an image arrives after the single Thread refresh was already spent. On 2026-12-24 a request timed out after 301s with `DM reports 2 replies; Thread displayed 0`, although Slack timestamps put the image reply 137 seconds after the prompt and a separate `wait` fetched it in 21 seconds. When the original DM message still shows more replies than the Thread for a full poll after the refresh, the plugin now reopens the DM and the same Thread, as `wait` does, at most once every 45 seconds. The 300-second reply limit is unchanged, and it never resends or switches to another message.
+- The stall is reproduced in fixtures, with the Thread panel both stuck and closed; it has not been caught again live. All six plugins are aligned at `0.1.92`; only `slack-image` behavior changes. Update the installed plugins on Hub and refresh the command catalog.
+
 ## v0.1.91
 
 - `slack-image generate` and `wait` recover earlier when the original DM shows replies missing from the Thread. After a full poll without progress the plugin revisits the original permalink and can refresh once. Persistent discrepancies are reported in the timeout hint. It never resends or switches to another message.
